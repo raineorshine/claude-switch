@@ -5,17 +5,47 @@ on:
     branches: [main]
   pull_request:
 
-jobs:
-  test:
-    name: Build & Test
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
+permissions:
+  contents: read
 
-      - name: Install Zig 0.16.0
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig 0.17.0
         uses: mlugg/setup-zig@v2
         with:
-          version: "0.16.0"
+          version: "0.17.0"
+
+      - name: Check formatting
+        run: zig fmt --check build.zig src
+
+  test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # No macOS runner here: hosted macOS jobs often sit in the queue until they
+        # time out, and continue-on-error cannot mask a job no runner picked up.
+        # The cross-compile step below builds the macOS binaries and tests on Linux.
+        # Run the "macOS" workflow by hand to test on a real Mac runner.
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.0"
 
       - name: Build (debug)
         run: zig build
@@ -25,3 +55,24 @@ jobs:
 
       - name: Test
         run: zig build test
+
+      # Releases ship ReleaseSmall, which drops runtime safety checks. ReleaseSafe
+      # keeps overflow and bounds checks so the tests can catch those bugs.
+      - name: Test (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe
+
+      - name: Cross-compile Linux
+        if: runner.os == 'Linux'
+        run: |
+          zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSmall
+
+      # Releases build the macOS binaries this way, so this check is blocking.
+      - name: Cross-compile macOS
+        if: runner.os == 'Linux'
+        run: |
+          zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSmall
+          zig build -Dtarget=x86_64-macos -Doptimize=ReleaseSmall
+          # Compiles and links the macOS tests, including the macOS-only code, without running them.
+          zig build test -Dtarget=aarch64-macos
+          zig build test -Dtarget=x86_64-macos

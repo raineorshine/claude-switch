@@ -1,0 +1,533 @@
+//! rename.zig — rename a profile across its config files, Keychain entry and Desktop data
+
+const std = @import("std");
+const bind = @import("bind.zig");
+const credentials = @import("credentials.zig");
+const desktop = @import("desktop.zig");
+const display = @import("display.zig");
+const isolated = @import("isolated.zig");
+const keychain = @import("keychain.zig");
+const paths = @import("paths.zig");
+const profile = @import("profile.zig");
+const run = @import("run.zig");
+const skills = @import("skills.zig");
+const testutil = @import("testutil.zig");
+
+const c = @import("c");
+
+pub const Report = struct {
+    code_renamed: bool = false,
+    active_relinked: bool = false,
+    desktop_renamed: bool = false,
+    owner_updated: bool = false,
+    owner_dangling: bool = false,
+    /// Profiles that shared from the renamed one and now name the new one.
+    shares_updated: usize = 0,
+};
+
+pub const RenameArgs = union(enum) {
+    pair: struct { old: []const u8, new: []const u8 },
+    pick_old: []const u8,
+    usage,
+};
+
+/// Reads `rename [old] <new>`: with a single name the old profile is picked,
+/// which needs a terminal.
+pub fn parseArgs(first: ?[]const u8, second: ?[]const u8, interactive: bool) RenameArgs {
+    const a = first orelse return .usage;
+    if (second) |b| return .{ .pair = .{ .old = a, .new = b } };
+    if (interactive) return .{ .pick_old = a };
+    return .usage;
+}
+
+pub fn validate(old: []const u8, new: []const u8) !void {
+    if (!run.isValidName(old)) return error.InvalidProfileName;
+    if (!bind.isValidName(new)) return error.InvalidNewName;
+    if (std.mem.eql(u8, old, new)) return error.SameName;
+}
+
+/// Verifies every precondition without changing anything.
+pub fn checkIn(gpa: std.mem.Allocator, base: []const u8, old: []const u8, new: []const u8) !void {
+    try validate(old, new);
+
+    const old_json = try paths.profileJsonIn(gpa, base, old);
+    defer gpa.free(old_json);
+    if (!desktop.pathExists(gpa, old_json)) return error.ProfileNotFound;
+
+    const new_dir = try paths.profileDirIn(gpa, base, new);
+    defer gpa.free(new_dir);
+    const new_legacy = try paths.legacyProfileJsonIn(gpa, base, new);
+    defer gpa.free(new_legacy);
+    const new_desktop = try paths.desktopProfileDirIn(gpa, base, new);
+    defer gpa.free(new_desktop);
+    for ([_][]const u8{ new_dir, new_legacy, new_desktop }) |path| {
+        if (desktop.pathExists(gpa, path) or desktop.isSymlink(gpa, path)) return error.ProfileAlreadyExists;
+    }
+}
+
+/// Renames the files and Desktop data of a profile inside `base`. On a
+/// failure part-way it puts back what it already moved.
+pub fn renameIn(gpa: std.mem.Allocator, base: []const u8, old: []const u8, new: []const u8, opts: profile.Options) !Report {
+    try checkIn(gpa, base, old, new);
+
+    var report: Report = .{};
+
+    const old_dir = try paths.profileDirIn(gpa, base, old);
+    defer gpa.free(old_dir);
+    const new_dir = try paths.profileDirIn(gpa, base, new);
+    defer gpa.free(new_dir);
+    const old_desktop = try paths.desktopProfileDirIn(gpa, base, old);
+    defer gpa.free(old_desktop);
+    const new_desktop = try paths.desktopProfileDirIn(gpa, base, new);
+    defer gpa.free(new_desktop);
+
+    const active = try profile.currentIn(gpa, base);
+    defer if (active) |a| gpa.free(a);
+    const was_active = opts.code and active != null and std.mem.eql(u8, active.?, old);
+
+    errdefer if (was_active) profile.switchLinksIn(gpa, base, old) catch {};
+
+    var dir_moved = false;
+    errdefer if (dir_moved) desktop.renameC(gpa, new_dir, old_dir) catch {};
+
+    if (opts.code) {
+        try desktop.renameC(gpa, old_dir, new_dir);
+        dir_moved = true;
+        report.code_renamed = true;
+        if (was_active) {
+            try profile.switchLinksIn(gpa, base, new);
+            report.active_relinked = true;
+        }
+        report.shares_updated = updateSharesIn(gpa, base, old, new);
+    }
+
+    const owner = try desktop.ownerIn(gpa, base);
+    defer if (owner) |o| gpa.free(o);
+    const owns_main = owner != null and std.mem.eql(u8, owner.?, old);
+
+    if (opts.desktop) {
+        if (desktop.pathExists(gpa, old_desktop)) {
+            try desktop.renameC(gpa, old_desktop, new_desktop);
+            report.desktop_renamed = true;
+        }
+        if (owns_main) {
+            desktop.writeOwnerIn(gpa, base, new);
+            report.owner_updated = true;
+        }
+    } else if (opts.code and owns_main) {
+        report.owner_dangling = true;
+    }
+
+    return report;
+}
+
+/// Points the profiles that shared from `old` at `new`. Best effort: the
+/// rename itself already succeeded, so a failure here only warns.
+fn updateSharesIn(gpa: std.mem.Allocator, base: []const u8, old: []const u8, new: []const u8) usize {
+    const profiles = profile.listIn(gpa, base) catch return 0;
+    defer {
+        for (profiles) |p| gpa.free(p);
+        gpa.free(profiles);
+    }
+    return skills.renameSourceIn(gpa, base, profiles, old, new) catch |e| {
+        display.print("⚠️  Could not update the profiles that share from '{s}': {s}. Run `csw unshare` and `csw share {s} <target>` for each.\n", .{ old, @errorName(e), new });
+        return 0;
+    };
+}
+
+/// Same as `renameIn`, plus the per-directory Keychain login: it is copied
+/// to the new service first and the old one removed only once the files moved.
+pub fn renameWithCredentialsIn(gpa: std.mem.Allocator, io: std.Io, base: []const u8, old: []const u8, new: []const u8, opts: profile.Options) !Report {
+    try checkIn(gpa, base, old, new);
+
+    const copied = opts.code and try credentials.copyProfile(gpa, io, base, old, new);
+    errdefer if (copied) credentials.forget(gpa, io, base, new) catch {};
+
+    const report = try renameIn(gpa, base, old, new, opts);
+    if (opts.code) try credentials.forget(gpa, io, base, old);
+    return report;
+}
+
+pub fn cmdRename(gpa: std.mem.Allocator, io: std.Io, old: []const u8, new: []const u8, opts: profile.Options) !void {
+    const h = try paths.home(gpa);
+    defer gpa.free(h);
+
+    if (opts.desktop) try isolated.refuseWhenOpen(gpa, io, h, old);
+    const report = renameWithCredentialsIn(gpa, io, h, old, new, opts) catch |e| {
+        reportError(old, new, e);
+        return e;
+    };
+
+    const msg = try std.fmt.allocPrint(gpa, "Renamed '{s}' to '{s}'", .{ old, new });
+    defer gpa.free(msg);
+    display.ok(msg);
+    if (report.active_relinked) display.info("The active profile was re-linked");
+    if (report.shares_updated > 0) {
+        const shares = try std.fmt.allocPrint(gpa, "{d} profile(s) sharing from '{s}' now share from '{s}'", .{ report.shares_updated, old, new });
+        defer gpa.free(shares);
+        display.info(shares);
+    }
+    if (report.desktop_renamed or report.owner_updated) {
+        display.info("Claude Desktop data was renamed");
+    } else if (opts.desktop) {
+        display.info("No Claude Desktop data found for that profile");
+    }
+    if (report.owner_dangling) {
+        const warn = try std.fmt.allocPrint(gpa, "Claude Desktop data still belongs to '{s}'; run: csw rename {s} {s} --desktop", .{ old, old, new });
+        defer gpa.free(warn);
+        display.info(warn);
+    }
+    const follow_up = try std.fmt.allocPrint(
+        gpa,
+        "Update any .csw file naming '{s}' and restart shells whose CLAUDE_CONFIG_DIR still points at ~/.claude.{s}",
+        .{ old, old },
+    );
+    defer gpa.free(follow_up);
+    display.info(follow_up);
+}
+
+fn reportError(old: []const u8, new: []const u8, e: anyerror) void {
+    switch (e) {
+        error.InvalidProfileName => display.print("❌  Invalid profile name '{s}'\n", .{old}),
+        error.InvalidNewName => display.print("❌  Invalid new name '{s}'. Use only A-Z a-z 0-9 . _ - (max 64 chars)\n", .{new}),
+        error.SameName => display.print("❌  '{s}' already has that name\n", .{old}),
+        error.ProfileNotFound => display.print("❌  Profile '{s}' not found. Use: csw save {s}\n", .{ old, old }),
+        error.ProfileAlreadyExists => display.print("❌  '{s}' already exists. Pick another name or delete it first\n", .{new}),
+        else => display.print("❌  Could not rename '{s}' to '{s}': {s}. Nothing was left half-done\n", .{ old, new, @errorName(e) }),
+    }
+}
+
+fn tmpBase(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.Options.debug_io, &buf);
+    return alloc.dupe(u8, buf[0..len]);
+}
+
+fn touch(alloc: std.mem.Allocator, path: []const u8) !void {
+    const z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(z);
+    const fd = std.c.open(z, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.CreateFileFailed;
+    _ = std.c.close(fd);
+}
+
+fn symlinkTo(alloc: std.mem.Allocator, target: []const u8, link: []const u8) !void {
+    const target_z = try alloc.dupeSentinel(u8, target, 0);
+    defer alloc.free(target_z);
+    const link_z = try alloc.dupeSentinel(u8, link, 0);
+    defer alloc.free(link_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(target_z, link_z));
+}
+
+const Fixture = struct {
+    tmp: std.testing.TmpDir,
+    base: []u8,
+
+    fn init(alloc: std.mem.Allocator) !Fixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const base = try tmpBase(alloc, &tmp);
+        return .{ .tmp = tmp, .base = base };
+    }
+
+    fn deinit(self: *Fixture, alloc: std.mem.Allocator) void {
+        alloc.free(self.base);
+        self.tmp.cleanup();
+    }
+
+    fn addProfile(self: Fixture, alloc: std.mem.Allocator, name: []const u8) !void {
+        const dir = try paths.profileDirIn(alloc, self.base, name);
+        defer alloc.free(dir);
+        try desktop.mkdirAllC(alloc, dir);
+        const json = try paths.profileJsonIn(alloc, self.base, name);
+        defer alloc.free(json);
+        try touch(alloc, json);
+    }
+
+    fn activate(self: Fixture, alloc: std.mem.Allocator, name: []const u8) !void {
+        try profile.switchLinksIn(alloc, self.base, name);
+    }
+
+    fn has(self: Fixture, alloc: std.mem.Allocator, relative: []const u8) !bool {
+        const path = try std.fs.path.join(alloc, &.{ self.base, relative });
+        defer alloc.free(path);
+        return desktop.pathExists(alloc, path);
+    }
+};
+
+test "parseArgs reads two names, one name with a terminal, or asks for usage" {
+    const pair = parseArgs("a", "b", false).pair;
+    try std.testing.expectEqualStrings("a", pair.old);
+    try std.testing.expectEqualStrings("b", pair.new);
+    try std.testing.expectEqualStrings("b", parseArgs("b", null, true).pick_old);
+    try std.testing.expect(parseArgs("b", null, false) == .usage);
+    try std.testing.expect(parseArgs(null, null, true) == .usage);
+}
+
+test "validate rejects bad and identical names" {
+    try validate("work", "job");
+    try std.testing.expectError(error.InvalidProfileName, validate("a/b", "job"));
+    try std.testing.expectError(error.InvalidNewName, validate("work", "a b"));
+    try std.testing.expectError(error.InvalidNewName, validate("work", "$(x)"));
+    try std.testing.expectError(error.SameName, validate("work", "work"));
+}
+
+test "checkIn needs the old profile and a free new name" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    try std.testing.expectError(error.ProfileNotFound, checkIn(alloc, fx.base, "work", "job"));
+    try fx.addProfile(alloc, "work");
+    try checkIn(alloc, fx.base, "work", "job");
+
+    try fx.addProfile(alloc, "job");
+    try std.testing.expectError(error.ProfileAlreadyExists, checkIn(alloc, fx.base, "work", "job"));
+}
+
+test "checkIn refuses a new name that already has Desktop data or a dangling dir" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+
+    const d_new = try paths.desktopProfileDirIn(alloc, fx.base, "job");
+    defer alloc.free(d_new);
+    try desktop.mkdirAllC(alloc, d_new);
+    try std.testing.expectError(error.ProfileAlreadyExists, checkIn(alloc, fx.base, "work", "job"));
+}
+
+test "renameIn moves the directory with the config inside" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+
+    const report = try renameIn(alloc, fx.base, "work", "job", .{});
+    try std.testing.expect(report.code_renamed);
+    try std.testing.expect(!report.active_relinked);
+    try std.testing.expect(!try fx.has(alloc, ".claude.work"));
+    try std.testing.expect(try fx.has(alloc, ".claude.job/.claude.json"));
+
+    const new_json = try paths.profileJsonIn(alloc, fx.base, "job");
+    defer alloc.free(new_json);
+    try std.testing.expect(!desktop.isSymlink(alloc, new_json));
+}
+
+test "renameIn leaves the config file itself untouched" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+    try fx.tmp.dir.writeFile(std.Options.debug_io, .{ .sub_path = ".claude.work/.claude.json", .data = "mine" });
+
+    _ = try renameIn(alloc, fx.base, "work", "job", .{});
+
+    const content = try fx.tmp.dir.readFileAlloc(std.Options.debug_io, ".claude.job/.claude.json", alloc, .limited(64));
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings("mine", content);
+}
+
+test "renameIn re-links the active profile" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+    try fx.activate(alloc, "work");
+
+    const report = try renameIn(alloc, fx.base, "work", "job", .{});
+    try std.testing.expect(report.active_relinked);
+
+    const active = (try profile.currentIn(alloc, fx.base)).?;
+    defer alloc.free(active);
+    try std.testing.expectEqualStrings("job", active);
+}
+
+test "renameIn rolls back when the new name is invalid or taken" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+    try fx.addProfile(alloc, "job");
+
+    try std.testing.expectError(error.ProfileAlreadyExists, renameIn(alloc, fx.base, "work", "job", .{}));
+    try std.testing.expectError(error.InvalidNewName, renameIn(alloc, fx.base, "work", "a b", .{}));
+    try std.testing.expect(try fx.has(alloc, ".claude.work/.claude.json"));
+    try std.testing.expect(!try fx.has(alloc, ".claude.job.json"));
+}
+
+test "renameIn puts the files back when re-linking fails" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+    try fx.activate(alloc, "work");
+
+    const cj = try paths.claudeJsonIn(alloc, fx.base);
+    defer alloc.free(cj);
+    desktop.deletePathC(alloc, cj);
+    try touch(alloc, cj);
+
+    try std.testing.expectError(error.NotASymlink, renameIn(alloc, fx.base, "work", "job", .{}));
+    try std.testing.expect(try fx.has(alloc, ".claude.work/.claude.json"));
+    try std.testing.expect(!try fx.has(alloc, ".claude.job"));
+    const active = (try profile.currentIn(alloc, fx.base)).?;
+    defer alloc.free(active);
+    try std.testing.expectEqualStrings("work", active);
+}
+
+test "renameIn with --desktop renames stored data and the owner marker" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+    try fx.addProfile(alloc, "home");
+
+    const stored = try paths.desktopProfileDirIn(alloc, fx.base, "work");
+    defer alloc.free(stored);
+    try desktop.mkdirAllC(alloc, stored);
+    const main_dir = try paths.desktopDirIn(alloc, fx.base);
+    defer alloc.free(main_dir);
+    try desktop.mkdirAllC(alloc, main_dir);
+    desktop.writeOwnerIn(alloc, fx.base, "home");
+
+    const stored_only = try renameIn(alloc, fx.base, "work", "job", .{ .code = false, .desktop = true });
+    try std.testing.expect(stored_only.desktop_renamed);
+    try std.testing.expect(!stored_only.owner_updated);
+    try std.testing.expect(!stored_only.code_renamed);
+    try std.testing.expect(try fx.has(alloc, ".claude.work/.claude.json"));
+    try std.testing.expect(try fx.has(alloc, "Library/Application Support/Claude.job"));
+
+    const owner_home = (try desktop.ownerIn(alloc, fx.base)).?;
+    defer alloc.free(owner_home);
+    try std.testing.expectEqualStrings("home", owner_home);
+}
+
+test "renameIn with --all updates the owner marker of the main Desktop dir" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+
+    const main_dir = try paths.desktopDirIn(alloc, fx.base);
+    defer alloc.free(main_dir);
+    try desktop.mkdirAllC(alloc, main_dir);
+    desktop.writeOwnerIn(alloc, fx.base, "work");
+
+    const report = try renameIn(alloc, fx.base, "work", "job", profile.Options.both);
+    try std.testing.expect(report.code_renamed);
+    try std.testing.expect(report.owner_updated);
+    try std.testing.expect(!report.desktop_renamed);
+    try std.testing.expect(!report.owner_dangling);
+
+    const owner = (try desktop.ownerIn(alloc, fx.base)).?;
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings("job", owner);
+}
+
+test "renameIn without --desktop leaves Desktop alone and flags a dangling owner" {
+    const alloc = std.testing.allocator;
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+
+    const main_dir = try paths.desktopDirIn(alloc, fx.base);
+    defer alloc.free(main_dir);
+    try desktop.mkdirAllC(alloc, main_dir);
+    desktop.writeOwnerIn(alloc, fx.base, "work");
+
+    const report = try renameIn(alloc, fx.base, "work", "job", .{});
+    try std.testing.expect(report.owner_dangling);
+    try std.testing.expect(!report.owner_updated);
+
+    const owner = (try desktop.ownerIn(alloc, fx.base)).?;
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings("work", owner);
+}
+
+test "renameWithCredentialsIn moves the per-dir login with the files" {
+    if (!keychain.realKeychainEnabled()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tio = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer tio.deinit();
+    const io = tio.io();
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    const token = try testutil.uniqueToken(alloc);
+    defer alloc.free(token);
+    const old = try std.fmt.allocPrint(alloc, "csw-test-{s}-ren-old", .{token});
+    defer alloc.free(old);
+    const new = try std.fmt.allocPrint(alloc, "csw-test-{s}-ren-new", .{token});
+    defer alloc.free(new);
+    try fx.addProfile(alloc, old);
+
+    const old_service = try credentials.profileService(alloc, fx.base, old);
+    defer alloc.free(old_service);
+    const new_service = try credentials.profileService(alloc, fx.base, new);
+    defer alloc.free(new_service);
+    keychain.delete(alloc, io, old_service) catch {};
+    keychain.delete(alloc, io, new_service) catch {};
+    defer keychain.delete(alloc, io, old_service) catch {};
+    defer keychain.delete(alloc, io, new_service) catch {};
+
+    try keychain.set(alloc, io, old_service, "tester", "{\"claudeAiOauth\":{\"expiresAt\":1}}");
+    const report = try renameWithCredentialsIn(alloc, io, fx.base, old, new, .{});
+    try std.testing.expect(report.code_renamed);
+    try std.testing.expect(keychain.exists(alloc, io, new_service));
+    try std.testing.expect(!keychain.exists(alloc, io, old_service));
+}
+
+test "renameWithCredentialsIn keeps the old login when the rename is refused" {
+    if (!keychain.realKeychainEnabled()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tio = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer tio.deinit();
+    const io = tio.io();
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    const token = try testutil.uniqueToken(alloc);
+    defer alloc.free(token);
+    const old = try std.fmt.allocPrint(alloc, "csw-test-{s}-keep-old", .{token});
+    defer alloc.free(old);
+    const taken = try std.fmt.allocPrint(alloc, "csw-test-{s}-keep-new", .{token});
+    defer alloc.free(taken);
+    try fx.addProfile(alloc, old);
+    try fx.addProfile(alloc, taken);
+
+    const old_service = try credentials.profileService(alloc, fx.base, old);
+    defer alloc.free(old_service);
+    keychain.delete(alloc, io, old_service) catch {};
+    defer keychain.delete(alloc, io, old_service) catch {};
+    try keychain.set(alloc, io, old_service, "tester", "{}");
+
+    try std.testing.expectError(error.ProfileAlreadyExists, renameWithCredentialsIn(alloc, io, fx.base, old, taken, .{}));
+    try std.testing.expect(keychain.exists(alloc, io, old_service));
+}
+
+test "renameWithCredentialsIn skips the Keychain for Desktop-only renames" {
+    const alloc = std.testing.allocator;
+    var tio = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer tio.deinit();
+    const io = tio.io();
+    var fx = try Fixture.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.addProfile(alloc, "work");
+    const stored = try paths.desktopProfileDirIn(alloc, fx.base, "work");
+    defer alloc.free(stored);
+    try desktop.mkdirAllC(alloc, stored);
+
+    const report = try renameWithCredentialsIn(alloc, io, fx.base, "work", "job", .{ .code = false, .desktop = true });
+    try std.testing.expect(report.desktop_renamed);
+    try std.testing.expect(!report.code_renamed);
+}
+
+test "reportError covers every error kind" {
+    reportError("a", "b", error.InvalidProfileName);
+    reportError("a", "b", error.InvalidNewName);
+    reportError("a", "b", error.SameName);
+    reportError("a", "b", error.ProfileNotFound);
+    reportError("a", "b", error.ProfileAlreadyExists);
+    reportError("a", "b", error.RenameFailed);
+}

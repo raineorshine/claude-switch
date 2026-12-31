@@ -1,0 +1,8 @@
+{
+  "version": "1.4.0",
+  "assets": {
+    "aarch64-darwin": { "name": "csw-aarch64-apple-darwin", "sha256": "2f4b0c1ad2bf490e283e64c9a0d3fe9591a89d975579c9f7b15618c5821ccd3c" },
+    "aarch64-linux": { "name": "csw-aarch64-unknown-linux-musl", "sha256": "eeabc54ccbea45d761c30f6a0982714e765d14374008aafd608a21f46e5b5f0e" },
+    "x86_64-linux": { "name": "csw-x86_64-unknown-linux-musl", "sha256": "f5d34c5b97ff4c09b01c46fec563f6ba3fedfd77a8419faeb798375150ee7eb2" }
+  }
+}

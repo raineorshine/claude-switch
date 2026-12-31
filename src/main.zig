@@ -1,40 +1,79 @@
-//! main.zig — entry point e parser de argumentos
+//! main.zig — entry point and argument parser
 
 const std = @import("std");
 const display = @import("display.zig");
+const bind = @import("bind.zig");
+const channel = @import("channel.zig");
+const commands = @import("commands.zig");
+const completion = @import("completion.zig");
+const credentials = @import("credentials.zig");
+const doctor = @import("doctor.zig");
 const keychain = @import("keychain.zig");
+const layout = @import("layout.zig");
+const manpage = @import("manpage.zig");
 const desktop = @import("desktop.zig");
+const isolated = @import("isolated.zig");
 const paths = @import("paths.zig");
+const picker = @import("picker.zig");
+const platform = @import("platform.zig");
 const profile = @import("profile.zig");
+const rename = @import("rename.zig");
+const run_cmd = @import("run.zig");
+const share = @import("share.zig");
+const session = @import("session.zig");
+const update = @import("update.zig");
+const vars = @import("vars.zig");
+const version = @import("version.zig");
 
-// Re-exporta os módulos para que `zig build test` colete todos os test blocks.
 comptime {
     _ = @import("crypto.zig");
     _ = @import("display.zig");
     _ = @import("keychain.zig");
+    _ = @import("manpage.zig");
     _ = @import("desktop.zig");
+    _ = @import("isolated.zig");
     _ = @import("paths.zig");
+    _ = @import("picker.zig");
+    _ = @import("platform.zig");
+    _ = @import("bind.zig");
+    _ = @import("channel.zig");
+    _ = @import("commands.zig");
+    _ = @import("completion.zig");
+    _ = @import("credentials.zig");
+    _ = @import("doctor.zig");
     _ = @import("profile.zig");
-    _ = @import("skills.zig");
+    _ = @import("rename.zig");
+    _ = @import("run.zig");
+    _ = @import("session.zig");
+    _ = @import("share.zig");
     _ = @import("plugins.zig");
+    _ = @import("skills.zig");
+    _ = @import("testutil.zig");
+    _ = @import("update.zig");
+    _ = @import("vars.zig");
+    _ = @import("version.zig");
 }
 
 const KEYCHAIN_CODE = "Claude Code-credentials";
-const KC_PROFILE_CODE = "csw-code-";
+const DESKTOP_FLAG = "--desktop";
+const ALL_FLAG = "--all";
+const FROM_CWD_FLAG = "--from-cwd";
+const EDGE_FLAG = "--edge";
+const VERBOSE_FLAG = "--verbose";
+const SHELL_FLAG = "--shell";
 const GITHUB_REPO = "mtxr/claude-switch";
-const VERSION = "0.2.6"; // x-release-please-version
+const VERSION = "1.4.0"; // x-release-please-version
 const UPDATE_CACHE_FILE = "/tmp/csw-update-cache";
-const UPDATE_CHECK_INTERVAL_S = 86400; // 24h
+const UPDATE_CHECK_INTERVAL_S = 86400;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
-    // Collect args (skip argv[0])
     var args_list: std.ArrayList([]const u8) = .empty;
     defer args_list.deinit(gpa);
     var iter = init.minimal.args.iterate();
-    _ = iter.next(); // skip program name
+    _ = iter.next();
     while (iter.next()) |arg| {
         try args_list.append(gpa, arg);
     }
@@ -45,74 +84,40 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-fn parseSemver(v: []const u8) [3]u32 {
-    var parts = std.mem.splitScalar(u8, v, '.');
-    var result = [3]u32{ 0, 0, 0 };
-    var i: usize = 0;
-    while (parts.next()) |part| : (i += 1) {
-        if (i >= 3) break;
-        result[i] = std.fmt.parseInt(u32, part, 10) catch 0;
-    }
-    return result;
-}
-
-fn isNewerVersion(candidate: []const u8, current: []const u8) bool {
-    const c = parseSemver(candidate);
-    const cur = parseSemver(current);
-    if (c[0] != cur[0]) return c[0] > cur[0];
-    if (c[1] != cur[1]) return c[1] > cur[1];
-    return c[2] > cur[2];
-}
-
-fn readUpdateCache(gpa: std.mem.Allocator, cache_path_z: [*:0]const u8) struct { version: ?[]const u8, checked: i64 } {
+fn readUpdateCache(gpa: std.mem.Allocator, cache_path_z: [*:0]const u8) version.UpdateCache {
     const fd = std.c.open(cache_path_z, .{}, @as(std.c.mode_t, 0));
     if (fd < 0) return .{ .version = null, .checked = 0 };
     defer _ = std.c.close(fd);
     var buf: [256]u8 = undefined;
     const n = std.c.read(fd, &buf, buf.len);
     if (n <= 0) return .{ .version = null, .checked = 0 };
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, buf[0..@intCast(n)], .{}) catch
-        return .{ .version = null, .checked = 0 };
-    defer parsed.deinit();
-    if (parsed.value != .object) return .{ .version = null, .checked = 0 };
-    var checked: i64 = 0;
-    var version: ?[]const u8 = null;
-    if (parsed.value.object.get("checked")) |v| {
-        if (v == .integer) checked = v.integer;
-    }
-    if (parsed.value.object.get("latest")) |v| {
-        if (v == .string) version = gpa.dupe(u8, v.string) catch null;
-    }
-    return .{ .version = version, .checked = checked };
+    return version.parseUpdateCache(gpa, buf[0..@intCast(n)]);
 }
 
 fn checkUpdateSilent(gpa: std.mem.Allocator, io: std.Io) void {
-    const c_time = @cImport(@cInclude("time.h"));
+    const c_time = @import("c");
     const now: i64 = c_time.time(null);
 
-    const cache_path_z = gpa.dupeZ(u8, UPDATE_CACHE_FILE) catch return;
+    const cache_path_z = gpa.dupeSentinel(u8, UPDATE_CACHE_FILE, 0) catch return;
     defer gpa.free(cache_path_z);
 
     const cache = readUpdateCache(gpa, cache_path_z);
     defer if (cache.version) |v| gpa.free(v);
 
-    // Show notice from cache instantly — zero network latency
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_path = platform.executablePath(&exe_buf) orelse return;
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const kind = update.detectInstall(update.resolveExecutable(&real_buf, exe_path));
+
     if (cache.version) |latest| {
-        if (isNewerVersion(latest, VERSION)) {
-            const msg = std.fmt.allocPrint(gpa, "Update available: v{s} → v{s}  (run: csw update)", .{ VERSION, latest }) catch return;
+        if (version.isNewerVersion(latest, VERSION)) {
+            const msg = update.updateNotice(gpa, VERSION, latest, kind) catch return;
             defer gpa.free(msg);
             display.info(msg);
         }
     }
 
-    // If cache is fresh, nothing else to do
     if (now - cache.checked < UPDATE_CHECK_INTERVAL_S) return;
-
-    // Spawn self as background process to refresh the cache — parent returns immediately
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var size: u32 = @intCast(exe_buf.len);
-    if (std.c._NSGetExecutablePath(&exe_buf, &size) != 0) return;
-    const exe_path = std.mem.sliceTo(&exe_buf, 0);
 
     _ = std.process.spawn(io, .{
         .argv = &.{ exe_path, "--check-update-bg" },
@@ -120,15 +125,13 @@ fn checkUpdateSilent(gpa: std.mem.Allocator, io: std.Io) void {
         .stdout = .ignore,
         .stderr = .ignore,
     }) catch return;
-    // Don't wait — child runs in background and writes to cache, parent continues
 }
 
-// Hidden command: fetch latest release from GitHub and write to cache. No output.
 fn cmdCheckUpdateBg(gpa: std.mem.Allocator, io: std.Io) void {
-    const c_time = @cImport(@cInclude("time.h"));
+    const c_time = @import("c");
     const now: i64 = c_time.time(null);
 
-    const cache_path_z = gpa.dupeZ(u8, UPDATE_CACHE_FILE) catch return;
+    const cache_path_z = gpa.dupeSentinel(u8, UPDATE_CACHE_FILE, 0) catch return;
     defer gpa.free(cache_path_z);
 
     const url = std.fmt.allocPrint(gpa, "https://api.github.com/repos/{s}/releases/latest", .{GITHUB_REPO}) catch return;
@@ -148,16 +151,11 @@ fn cmdCheckUpdateBg(gpa: std.mem.Allocator, io: std.Io) void {
     };
     if (!success) return;
 
-    var latest: []const u8 = VERSION;
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, result.stdout, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value == .object) {
-        if (parsed.value.object.get("tag_name")) |v| {
-            if (v == .string) latest = std.mem.trimStart(u8, v.string, "v");
-        }
-    }
+    const latest_owned = version.latestFromRelease(gpa, result.stdout) catch return;
+    defer if (latest_owned) |l| gpa.free(l);
+    const latest = latest_owned orelse VERSION;
 
-    const json = std.fmt.allocPrint(gpa, "{{\"checked\":{d},\"latest\":\"{s}\"}}\n", .{ now, latest }) catch return;
+    const json = version.formatUpdateCache(gpa, now, latest) catch return;
     defer gpa.free(json);
     const fd = std.c.open(cache_path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return;
@@ -165,76 +163,258 @@ fn cmdCheckUpdateBg(gpa: std.mem.Allocator, io: std.Io) void {
     _ = std.c.write(fd, json.ptr, json.len);
 }
 
+/// Whether the command should first move profiles stored the old way into
+/// their directories. Commands that only print text, the per-prompt hook
+/// helper (it moves the one profile it uses) and `doctor` (which reports the
+/// state as it is) leave the disk alone.
+pub fn migratesLayout(args: []const []const u8) bool {
+    const cmd = if (args.len > 0) args[0] else "";
+    const leaves_disk_alone = [_][]const u8{ "hook", "completion", "man", "doctor", "update", "--version", "-v", "--help", "-h", "help", "--check-update-bg" };
+    for (leaves_disk_alone) |name| {
+        if (std.mem.eql(u8, cmd, name)) return false;
+    }
+    if (std.mem.eql(u8, cmd, "env") and hasFlag(args, FROM_CWD_FLAG)) return false;
+    return true;
+}
+
+fn moveOldLayoutIn(gpa: std.mem.Allocator, quiet: bool) void {
+    const h = paths.home(gpa) catch return;
+    defer gpa.free(h);
+    const moved = layout.migrateAllIn(gpa, h) catch return;
+    if (moved == 0 or quiet) return;
+    const msg = std.fmt.allocPrint(gpa, "Moved {d} profile config(s) into their directories (~/.claude.<name>/.claude.json)", .{moved}) catch return;
+    defer gpa.free(msg);
+    display.info(msg);
+}
+
 fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     const cmd = if (args.len > 0) args[0] else "";
-    // Background worker spawned by checkUpdateSilent — runs silently and exits
     if (std.mem.eql(u8, cmd, "--check-update-bg")) {
         cmdCheckUpdateBg(gpa, io);
         return;
     }
 
-    const skip_check = std.mem.eql(u8, cmd, "update") or
+    const skip_check = commands.skipsUpdateCheck(cmd) or
         std.mem.eql(u8, cmd, "--version") or
         std.mem.eql(u8, cmd, "-v");
     if (!skip_check) checkUpdateSilent(gpa, io);
 
-    if (args.len == 0) return profile.cmdPick(gpa, io);
+    if (migratesLayout(args)) moveOldLayoutIn(gpa, std.mem.eql(u8, cmd, "_profiles"));
+
+    if (args.len == 0) return profile.cmdPick(gpa, io, .{});
+
+    const opts = parseOptions(args);
+
+    const interactive = std.c.isatty(std.posix.STDIN_FILENO) == 1;
+    const given = firstPositional(args);
+    const name_source = nameSource(given, commandPicksName(cmd), interactive);
 
     const needsName = struct {
-        fn check(a: []const []const u8, c: []const u8) ![]const u8 {
-            if (a.len < 2) {
-                display.print("❌  Usage: csw {s} <name>\n", .{c});
-                return error.MissingArg;
-            }
-            return a[1];
+        fn check(c: []const u8) error{MissingArg} {
+            display.print("❌  Usage: csw {s} <name>\n", .{c});
+            return error.MissingArg;
+        }
+    }.check;
+    const needsShell = struct {
+        fn check(c: []const u8) error{MissingArg} {
+            display.print("❌  Usage: csw {s} <shell>\n", .{c});
+            return error.MissingArg;
         }
     }.check;
 
     if (std.mem.eql(u8, cmd, "save")) {
-        return profile.cmdSave(gpa, io, try needsName(args, "save"));
-    } else if (std.mem.eql(u8, cmd, "use")) {
-        return profile.cmdUse(gpa, io, try needsName(args, "use"));
-    } else if (std.mem.eql(u8, cmd, "switch")) {
-        display.info("'switch' is deprecated, use 'use' instead");
-        return profile.cmdUse(gpa, io, try needsName(args, "switch"));
+        const name = (try resolveName(gpa, io, given, name_source, cmd, "Overwrite profile > ")) orelse return;
+        defer gpa.free(name);
+        return profile.cmdSave(gpa, io, name, opts);
+    } else if (std.mem.eql(u8, cmd, "use") or std.mem.eql(u8, cmd, "switch")) {
+        if (std.mem.eql(u8, cmd, "switch")) display.info("'switch' is deprecated, use 'use' instead");
+        const name = (try resolveName(gpa, io, given, name_source, cmd, "Pick profile > ")) orelse return;
+        defer gpa.free(name);
+        return profile.cmdUse(gpa, io, name, opts);
     } else if (std.mem.eql(u8, cmd, "new")) {
-        return profile.cmdNew(gpa, io, try needsName(args, "new"));
-    } else if (std.mem.eql(u8, cmd, "share") or std.mem.eql(u8, cmd, "share-skills")) {
-        if (args.len < 3) {
+        return profile.cmdNew(gpa, io, given orelse return needsName(cmd), opts);
+    } else if (std.mem.eql(u8, cmd, "rename")) {
+        switch (rename.parseArgs(given, secondPositional(args), interactive)) {
+            .pair => |names| return rename.cmdRename(gpa, io, names.old, names.new, opts),
+            .pick_old => |new_name| {
+                const old = (try profile.pickName(gpa, io, "Rename profile > ")) orelse return;
+                defer gpa.free(old);
+                return rename.cmdRename(gpa, io, old, new_name, opts);
+            },
+            .usage => {
+                display.print("❌  Usage: csw rename [old] <new>\n", .{});
+                return error.MissingArg;
+            },
+        }
+    } else if (std.mem.eql(u8, cmd, "share")) {
+        const target = secondPositional(args);
+        if (given == null or target == null) {
             display.print("❌  Usage: csw share <source> <target>\n", .{});
             return error.MissingArg;
         }
-        return profile.cmdShare(gpa, io, args[1], args[2]);
-    } else if (std.mem.eql(u8, cmd, "unshare") or std.mem.eql(u8, cmd, "unshare-skills")) {
-        return profile.cmdUnshare(gpa, try needsName(args, "unshare"));
+        return share.cmdShare(gpa, io, given.?, target.?);
+    } else if (std.mem.eql(u8, cmd, "unshare")) {
+        return share.cmdUnshare(gpa, given orelse return needsName(cmd));
     } else if (std.mem.eql(u8, cmd, "delete")) {
-        const name_opt: ?[]const u8 = if (args.len >= 2) args[1] else null;
-        return profile.cmdDelete(gpa, io, name_opt);
+        return profile.cmdDelete(gpa, io, given, opts);
     } else if (std.mem.eql(u8, cmd, "list")) {
-        return profile.cmdList(gpa, io);
+        return profile.cmdList(gpa, io, opts);
     } else if (std.mem.eql(u8, cmd, "whoami")) {
         return cmdWhoami(gpa, io);
     } else if (std.mem.eql(u8, cmd, "pick")) {
-        return profile.cmdPick(gpa, io);
+        return profile.cmdPick(gpa, io, opts);
     } else if (std.mem.eql(u8, cmd, "doctor")) {
         return cmdDoctor(gpa, io);
     } else if (std.mem.eql(u8, cmd, "update")) {
-        const verbose = args.len >= 2 and std.mem.eql(u8, args[1], "--verbose");
-        return cmdUpdate(gpa, io, verbose);
+        return cmdUpdate(gpa, io, hasFlag(args, VERBOSE_FLAG), hasFlag(args, EDGE_FLAG));
+    } else if (std.mem.eql(u8, cmd, "run")) {
+        const name = (try resolveName(gpa, io, given, name_source, cmd, "Run with profile > ")) orelse return;
+        defer gpa.free(name);
+        return run_cmd.cmdRun(gpa, io, name, forwardedClaudeArgs(args, given != null));
+    } else if (std.mem.eql(u8, cmd, "desktop")) {
+        const name = (try resolveName(gpa, io, given, name_source, cmd, "Open Desktop for profile > ")) orelse return;
+        defer gpa.free(name);
+        return isolated.cmdDesktop(gpa, io, name);
+    } else if (std.mem.eql(u8, cmd, "login")) {
+        const name = (try resolveName(gpa, io, given, name_source, cmd, "Log in profile > ")) orelse return;
+        defer gpa.free(name);
+        return run_cmd.cmdLogin(gpa, io, name);
+    } else if (std.mem.eql(u8, cmd, "env") and hasFlag(args, FROM_CWD_FLAG)) {
+        return bind.cmdEnvFromCwd(gpa, io, shellFlag(args));
+    } else if (std.mem.eql(u8, cmd, "env")) {
+        const name = (try resolveName(gpa, io, given, name_source, cmd, "Export profile > ")) orelse return;
+        defer gpa.free(name);
+        return run_cmd.cmdEnv(gpa, name);
+    } else if (std.mem.eql(u8, cmd, "var")) {
+        return cmdVar(gpa, io, args, interactive);
+    } else if (std.mem.eql(u8, cmd, "bind")) {
+        const name = (try resolveName(gpa, io, given, name_source, cmd, "Bind profile > ")) orelse return;
+        defer gpa.free(name);
+        return bind.cmdBind(gpa, name);
+    } else if (std.mem.eql(u8, cmd, "unbind")) {
+        return bind.cmdUnbind(gpa);
+    } else if (std.mem.eql(u8, cmd, "hook")) {
+        return bind.cmdHook(gpa, given orelse return needsShell(cmd));
+    } else if (std.mem.eql(u8, cmd, "completion")) {
+        return completion.cmdCompletion(gpa, given orelse return needsShell(cmd));
+    } else if (std.mem.eql(u8, cmd, "man")) {
+        return manpage.cmdMan(gpa, VERSION);
+    } else if (std.mem.eql(u8, cmd, "_profiles")) {
+        return cmdProfiles(gpa);
     } else if (std.mem.eql(u8, cmd, "logout-all")) {
-        return profile.cmdLogoutAll(gpa, io);
+        return profile.cmdLogoutAll(gpa, io, opts);
     } else if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        display.print("csw {s}\n", .{VERSION});
+        const shown = try channel.versionString(gpa, VERSION, channel.embedded_commit);
+        defer gpa.free(shown);
+        display.print("csw {s}\n", .{shown});
     } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
-        printHelp();
+        printHelp(gpa);
     } else {
         display.print("❌  Unknown command: {s}\n\n", .{cmd});
-        printHelp();
+        printHelp(gpa);
         return error.UnknownCommand;
     }
 }
 
-fn printHelp() void {
+/// `csw var <action> <name> [items...]`. Arguments are read by position so a
+/// value may start with '-'. `list` without a name opens the picker.
+fn cmdVar(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, interactive: bool) !void {
+    if (args.len < 2) return vars.usage(null);
+    const action = vars.parseAction(args[1]) orelse return vars.usage(null);
+    const given: ?[]const u8 = if (args.len >= 3) args[2] else null;
+    const name = switch (nameSource(given, action == .list, interactive)) {
+        .given => try gpa.dupe(u8, given.?),
+        .pick => (try profile.pickName(gpa, io, "List variables of profile > ")) orelse return,
+        .usage => return vars.usage(action),
+    };
+    defer gpa.free(name);
+    const items = if (args.len > 3) args[3..] else &[_][]const u8{};
+    return vars.cmdVar(gpa, action, name, items);
+}
+
+const NameSource = enum { given, pick, usage };
+
+pub fn commandPicksName(cmd: []const u8) bool {
+    return commands.picksName(cmd);
+}
+
+fn cmdProfiles(gpa: std.mem.Allocator) !void {
+    const names = profile.list(gpa) catch return;
+    defer {
+        for (names) |name| gpa.free(name);
+        gpa.free(names);
+    }
+    for (names) |name| display.print("{s}\n", .{name});
+}
+
+pub fn nameSource(given: ?[]const u8, can_pick: bool, interactive: bool) NameSource {
+    if (given != null) return .given;
+    if (can_pick and interactive) return .pick;
+    return .usage;
+}
+
+/// Arguments after the profile name that `csw run` forwards to claude; empty
+/// when the name came from the picker.
+pub fn forwardedClaudeArgs(args: []const []const u8, name_given: bool) []const []const u8 {
+    if (!name_given or args.len < 3) return &.{};
+    return args[2..];
+}
+
+fn resolveName(gpa: std.mem.Allocator, io: std.Io, given: ?[]const u8, source: NameSource, cmd: []const u8, prompt: []const u8) !?[]const u8 {
+    return switch (source) {
+        .given => try gpa.dupe(u8, given.?),
+        .pick => try profile.pickName(gpa, io, prompt),
+        .usage => {
+            display.print("❌  Usage: csw {s} <name>\n", .{cmd});
+            return error.MissingArg;
+        },
+    };
+}
+
+fn hasFlag(args: []const []const u8, flag: []const u8) bool {
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, flag)) return true;
+    }
+    return false;
+}
+
+fn shellFlag(args: []const []const u8) bind.Syntax {
+    for (args[1..], 1..) |arg, i| {
+        if (!std.mem.eql(u8, arg, SHELL_FLAG) or i + 1 >= args.len) continue;
+        const shell = completion.parseShell(args[i + 1]) orelse return .posix;
+        return bind.syntaxFor(shell);
+    }
+    return .posix;
+}
+
+fn parseOptions(args: []const []const u8) profile.Options {
+    if (hasFlag(args, ALL_FLAG)) return profile.Options.both;
+    if (hasFlag(args, DESKTOP_FLAG)) return .{ .code = false, .desktop = true };
+    return .{};
+}
+
+fn secondPositional(args: []const []const u8) ?[]const u8 {
+    var seen: usize = 0;
+    for (args[1..]) |arg| {
+        const is_flag = std.mem.eql(u8, arg, DESKTOP_FLAG) or std.mem.eql(u8, arg, ALL_FLAG);
+        if (is_flag) continue;
+        seen += 1;
+        if (seen == 2) return arg;
+    }
+    return null;
+}
+
+fn firstPositional(args: []const []const u8) ?[]const u8 {
+    for (args[1..]) |arg| {
+        const is_flag = std.mem.eql(u8, arg, DESKTOP_FLAG) or std.mem.eql(u8, arg, ALL_FLAG);
+        if (!is_flag) return arg;
+    }
+    return null;
+}
+
+fn printHelp(gpa: std.mem.Allocator) void {
+    const lines = commands.renderHelpLines(gpa) catch return;
+    defer gpa.free(lines);
     display.print(
         \\csw — Claude account switcher
         \\
@@ -242,20 +422,22 @@ fn printHelp() void {
         \\  csw <command> [name]
         \\
         \\COMMANDS:
-        \\  save <name>      Save current sessions as a named profile
-        \\  use <name>       Switch to a saved profile
-        \\  new <name>       Create a new empty profile slot
-        \\  share <source> <target>  Share local skills and plugins on each switch
-        \\  unshare <target>        Stop sharing and remove shared skill links
-        \\  delete [name]    Delete a profile
-        \\  list             List all saved profiles
-        \\  whoami           Show active session info
-        \\  pick             Interactive profile picker (sk / fzf)
-        \\  update [--verbose]  Update csw to the latest release
-        \\  logout-all       Log out and remove all active symlinks
-        \\  doctor           Check that everything csw needs is in order
+        \\{s}
+        \\Commands with [name] open the picker (sk, fzf or built-in) when the name is omitted in a terminal.
         \\
-    , .{});
+        \\OPTIONS:
+        \\  --desktop        Apply save, use, new, delete, list, pick and logout-all
+        \\                   to Claude Desktop only (default: Claude Code only)
+        \\  --all            Apply them to Claude Code and Claude Desktop together
+        \\
+    , .{lines});
+}
+
+fn printDoctorReport(report: doctor.Report) void {
+    for (report.items.items) |item| switch (item.level) {
+        .ok => doctorOk(item.label, item.detail),
+        .warn => doctorWarn(item.label, item.detail),
+    };
 }
 
 fn doctorOk(label: []const u8, detail: []const u8) void {
@@ -268,19 +450,31 @@ fn doctorFail(label: []const u8, detail: []const u8) void {
     display.print("\x1b[31m  [fail]\x1b[0m {s:<32} {s}\n", .{ label, detail });
 }
 
-fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io) !void {
-    display.print("\ncsw doctor\n\n", .{});
-    var issues: usize = 0;
+fn doctorCode(gpa: std.mem.Allocator, io: std.Io) void {
+    display.print("  Claude Code\n  ──────────────────────────────────\n", .{});
+    const found_detail: []const u8 = if (comptime platform.supports_keychain) "found (Keychain)" else "found (~/.claude/.credentials.json)";
+    if (keychain.get(gpa, io, KEYCHAIN_CODE)) |v| {
+        gpa.free(v);
+        doctorOk("Claude Code credentials", found_detail);
+    } else |_| {
+        doctorWarn("Claude Code credentials", "missing — run: claude auth login");
+    }
+}
 
-    // ── Claude Desktop ───────────────────────────────────────────────────────
-    display.print("  Claude Desktop\n  ──────────────────────────────────\n", .{});
+fn doctorDesktop(gpa: std.mem.Allocator, io: std.Io, h: []const u8, issues: *usize) !void {
+    display.print("\n  Claude Desktop\n  ──────────────────────────────────\n", .{});
+
+    if (comptime !platform.supports_desktop) {
+        doctorWarn("Claude Desktop", "not supported on this OS");
+        return;
+    }
 
     const app_exists = desktop.pathExists(gpa, "/Applications/Claude.app");
     if (app_exists) {
         doctorOk("Claude.app", "/Applications/Claude.app");
     } else {
         doctorFail("Claude.app", "not found — install from https://claude.ai/download");
-        issues += 1;
+        issues.* += 1;
     }
 
     const running = desktop.isRunning(gpa, io);
@@ -290,29 +484,13 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io) !void {
         doctorWarn("Process", "not running");
     }
 
-    // ── Keychain ─────────────────────────────────────────────────────────────
-    display.print("\n  Keychain\n  ──────────────────────────────────\n", .{});
-
     if (keychain.get(gpa, io, "Claude Safe Storage")) |v| {
         gpa.free(v);
         doctorOk("Claude Safe Storage", "found");
     } else |_| {
         doctorFail("Claude Safe Storage", "missing — open Claude Desktop to create it");
-        issues += 1;
+        issues.* += 1;
     }
-
-    if (keychain.get(gpa, io, KEYCHAIN_CODE)) |v| {
-        gpa.free(v);
-        doctorOk("Claude Code-credentials", "found");
-    } else |_| {
-        doctorWarn("Claude Code-credentials", "missing — run: claude auth login");
-    }
-
-    // ── Filesystem ───────────────────────────────────────────────────────────
-    display.print("\n  Data\n  ──────────────────────────────────\n", .{});
-
-    const h = try paths.home(gpa);
-    defer gpa.free(h);
 
     const desktop_dir = try paths.desktopDirIn(gpa, h);
     defer gpa.free(desktop_dir);
@@ -320,7 +498,7 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io) !void {
         doctorOk("Desktop data dir", "~/Library/Application Support/Claude/");
     } else {
         doctorFail("Desktop data dir", "missing — Claude Desktop has never run?");
-        issues += 1;
+        issues.* += 1;
     }
 
     const cookies_path = try std.fs.path.join(gpa, &.{ desktop_dir, "Cookies" });
@@ -329,7 +507,7 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io) !void {
         doctorOk("Cookies DB", "found");
     } else {
         doctorFail("Cookies DB", "missing");
-        issues += 1;
+        issues.* += 1;
     }
 
     if (desktop.hasSessionKeyCookie(gpa, h)) {
@@ -337,8 +515,40 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io) !void {
     } else {
         doctorWarn("sessionKey cookie", "absent — Desktop likely uses OAuth now (save/use still work)");
     }
+}
 
-    // ── Profiles ─────────────────────────────────────────────────────────────
+fn doctorDesktopOwner(gpa: std.mem.Allocator, h: []const u8, active: ?[]const u8, profiles: []const []const u8) !void {
+    const owner = (try desktop.ownerIn(gpa, h)) orelse {
+        doctorWarn("Desktop profile", "unassigned — run: csw save <name> --desktop");
+        return;
+    };
+    defer gpa.free(owner);
+
+    var known = false;
+    for (profiles) |p| known = known or std.mem.eql(u8, p, owner);
+    if (!known) {
+        const detail = try std.fmt.allocPrint(gpa, "'{s}' no longer exists — run: csw save <name> --desktop", .{owner});
+        defer gpa.free(detail);
+        doctorWarn("Desktop profile", detail);
+        return;
+    }
+
+    const same = active != null and std.mem.eql(u8, owner, active.?);
+    const detail = if (same) try gpa.dupe(u8, owner) else try std.fmt.allocPrint(gpa, "{s} (Code is on {s})", .{ owner, active orelse "none" });
+    defer gpa.free(detail);
+    doctorOk("Desktop profile", detail);
+}
+
+fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io) !void {
+    display.print("\ncsw doctor\n\n", .{});
+    var issues: usize = 0;
+
+    const h = try paths.home(gpa);
+    defer gpa.free(h);
+
+    doctorCode(gpa, io);
+    try doctorDesktop(gpa, io, h, &issues);
+
     display.print("\n  Profiles\n  ──────────────────────────────────\n", .{});
 
     const active = try profile.current(gpa);
@@ -361,30 +571,35 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io) !void {
     } else {
         doctorWarn("Saved profiles", "none");
     }
+    if (comptime platform.supports_desktop) try doctorDesktopOwner(gpa, h, active, profiles);
 
-    // ── Tools ────────────────────────────────────────────────────────────────
+    var profile_report: doctor.Report = .{};
+    defer profile_report.deinit(gpa);
+    try doctor.fileFindingsIn(gpa, h, profiles, &profile_report);
+    try doctor.loginFindings(gpa, io, h, profiles, &profile_report);
+    printDoctorReport(profile_report);
+
+    display.print("\n  Shell\n  ──────────────────────────────────\n", .{});
+    const cwd = try bind.currentDir(gpa);
+    defer gpa.free(cwd);
+    const bound = bind.envVar(bind.BOUND_VAR);
+    const current = bind.envVar("CLAUDE_CONFIG_DIR");
+    var shell_report: doctor.Report = .{};
+    defer shell_report.deinit(gpa);
+    try doctor.shellFindings(gpa, h, cwd, bound, current, &shell_report);
+    try doctor.overlapFindings(gpa, io, h, active, current, credentials.DEFAULT_SERVICE, &shell_report);
+    printDoctorReport(shell_report);
+
     display.print("\n  Tools\n  ──────────────────────────────────\n", .{});
 
-    var found_picker = false;
-    for (&[_][]const u8{ "sk", "fzf" }) |cmd| {
-        const result = std.process.run(gpa, io, .{
-            .argv = &.{ "which", cmd },
-            .stdout_limit = .limited(256),
-            .stderr_limit = .limited(256),
-        }) catch continue;
-        defer gpa.free(result.stdout);
-        defer gpa.free(result.stderr);
-        if (result.term == .exited and result.term.exited == 0) {
-            doctorOk("Fuzzy picker", cmd);
-            found_picker = true;
-            break;
-        }
-    }
-    if (!found_picker) {
-        doctorWarn("Fuzzy picker", "sk/fzf not found — install: brew install sk");
+    if (picker.systemCommand()) |cmd| {
+        doctorOk("Picker", cmd);
+    } else {
+        var detail_buf: [128]u8 = undefined;
+        const detail = std.fmt.bufPrint(&detail_buf, "built-in (for fuzzy search install: {s})", .{platform.picker_install_hint}) catch "built-in";
+        doctorOk("Picker", detail);
     }
 
-    // ── Summary ──────────────────────────────────────────────────────────────
     display.print("\n", .{});
     if (issues == 0) {
         display.ok("All checks passed.");
@@ -397,16 +612,11 @@ fn cmdDoctor(gpa: std.mem.Allocator, io: std.Io) !void {
 }
 
 fn cmdWhoami(gpa: std.mem.Allocator, io: std.Io) !void {
-    // ── Claude Code ──────────────────────────────────────────────────────────
     if (keychain.get(gpa, io, KEYCHAIN_CODE)) |token| {
         defer gpa.free(token);
         if (std.json.parseFromSlice(std.json.Value, gpa, token, .{})) |parsed| {
             defer parsed.deinit();
-            const oauth = if (parsed.value == .object)
-                parsed.value.object.get("claudeAiOauth") orelse .null
-            else
-                std.json.Value.null;
-            try printCodeSession(gpa, oauth);
+            try printCodeSession(gpa, session.oauthFromCredentials(parsed.value));
         } else |_| {
             display.section("Claude Code");
             display.row("Error", "failed to parse token");
@@ -416,22 +626,26 @@ fn cmdWhoami(gpa: std.mem.Allocator, io: std.Io) !void {
         display.row("Status", "no active session");
     }
 
-    // ── Claude Desktop ───────────────────────────────────────────────────────
-    if (desktop.getSessionKey(gpa, io)) |token| {
-        defer gpa.free(token);
-        const preview_len = @min(token.len, 15);
-        const preview = try std.fmt.allocPrint(gpa, "{s}...", .{token[0..preview_len]});
-        defer gpa.free(preview);
-        display.section("Claude Desktop");
-        display.row("Token type", "sessionKey (sk-ant-sid)");
-        display.row("Token", preview);
-        display.row("Storage", "Electron cookie (AES encrypted)");
-    } else |_| {
-        display.section("Claude Desktop");
-        display.row("Status", "not running or no session found");
+    const h = try paths.home(gpa);
+    defer gpa.free(h);
+    const desktop_owner = try desktop.ownerIn(gpa, h);
+    defer if (desktop_owner) |o| gpa.free(o);
+
+    display.section("Claude Desktop");
+    if (comptime !platform.supports_desktop) {
+        display.row("Status", "not supported on this OS");
+    } else {
+        display.row("Profile", desktop_owner orelse "unassigned");
+        if (desktop.getSessionKey(gpa, io)) |token| {
+            defer gpa.free(token);
+            display.row("Token type", "sessionKey (sk-ant-sid)");
+            display.row("Status", "sessionKey found");
+            display.row("Storage", "Electron cookie (AES encrypted)");
+        } else |_| {
+            display.row("Status", "not running or no session found");
+        }
     }
 
-    // ── Perfis salvos ────────────────────────────────────────────────────────
     const profiles = try profile.list(gpa);
     defer {
         for (profiles) |p| gpa.free(p);
@@ -446,44 +660,25 @@ fn cmdWhoami(gpa: std.mem.Allocator, io: std.Io) !void {
 
         for (profiles) |p| {
             const is_active = if (active) |a| std.mem.eql(u8, p, a) else false;
-            const marker: []const u8 = if (is_active) "  ◀  active" else "";
+            const is_desktop = desktop_owner != null and std.mem.eql(u8, p, desktop_owner.?);
+            const marker = profile.listMarker(is_active, is_desktop, profile.Options.both);
 
-            const svc = try std.fmt.allocPrint(gpa, "{s}{s}", .{ KC_PROFILE_CODE, p });
-            defer gpa.free(svc);
-
-            if (keychain.get(gpa, io, svc)) |token| {
+            const stored = try credentials.readProfile(gpa, io, h, p);
+            if (stored) |token| {
                 defer gpa.free(token);
                 if (std.json.parseFromSlice(std.json.Value, gpa, token, .{})) |parsed| {
                     defer parsed.deinit();
-                    const oauth = if (parsed.value == .object)
-                        parsed.value.object.get("claudeAiOauth") orelse std.json.Value.null
-                    else
-                        std.json.Value.null;
+                    const oauth = session.oauthFromCredentials(parsed.value);
 
                     const email_raw = try profile.profileJsonEmail(gpa, p);
                     defer if (email_raw) |e| gpa.free(e);
                     const email = email_raw orelse "?";
 
-                    const sub = if (oauth == .object)
-                        if (oauth.object.get("subscriptionType")) |v|
-                            if (v == .string) v.string else "?"
-                        else
-                            "?"
-                    else
-                        "?";
-
-                    const exp_ms: i64 = if (oauth == .object)
-                        if (oauth.object.get("expiresAt")) |v|
-                            if (v == .integer) v.integer else @as(i64, 0)
-                        else
-                            @as(i64, 0)
-                    else
-                        @as(i64, 0);
-
-                    const exp_str = try display.fmtExpiry(gpa, exp_ms);
+                    const sub = session.oauthString(oauth, "subscriptionType");
+                    const exp_str = try display.fmtExpiry(gpa, session.oauthInt(oauth, "expiresAt"));
                     defer gpa.free(exp_str);
 
-                    const email_short = email[0..@min(email.len, 30)];
+                    const email_short = session.shortEmail(email);
                     display.print(
                         "  • {s:<12} {s:<30} {s:<10} {s}{s}\n",
                         .{ p, email_short, sub, exp_str, marker },
@@ -491,7 +686,7 @@ fn cmdWhoami(gpa: std.mem.Allocator, io: std.Io) !void {
                 } else |_| {
                     display.print("  • {s}{s}\n", .{ p, marker });
                 }
-            } else |_| {
+            } else {
                 display.print("  • {s}{s}\n", .{ p, marker });
             }
         }
@@ -507,15 +702,11 @@ fn printCodeSession(gpa: std.mem.Allocator, oauth: std.json.Value) !void {
     const cj = try paths.claudeJsonIn(gpa, h);
     defer gpa.free(cj);
 
-    var email: []const u8 = "?";
-    var org: []const u8 = "";
-    var email_owned: ?[]const u8 = null;
-    var org_owned: ?[]const u8 = null;
-    defer if (email_owned) |e| gpa.free(e);
-    defer if (org_owned) |o| gpa.free(o);
+    var account = session.Account{ .email = null, .organization = null };
+    defer account.deinit(gpa);
 
     readProfileJson: {
-        const cj_z = gpa.dupeZ(u8, cj) catch break :readProfileJson;
+        const cj_z = gpa.dupeSentinel(u8, cj, 0) catch break :readProfileJson;
         defer gpa.free(cj_z);
         const fd = std.c.open(cj_z, .{}, @as(std.c.mode_t, 0));
         if (fd < 0) break :readProfileJson;
@@ -523,56 +714,22 @@ fn printCodeSession(gpa: std.mem.Allocator, oauth: std.json.Value) !void {
         var raw_buf: [1024 * 1024]u8 = undefined;
         const n = std.c.read(fd, &raw_buf, raw_buf.len);
         if (n <= 0) break :readProfileJson;
-        const content = raw_buf[0..@intCast(n)];
-        const parsed = std.json.parseFromSlice(std.json.Value, gpa, content, .{}) catch break :readProfileJson;
-        defer parsed.deinit();
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("oauthAccount")) |acct| {
-                if (acct == .object) {
-                    if (acct.object.get("emailAddress")) |v| {
-                        if (v == .string) {
-                            email_owned = gpa.dupe(u8, v.string) catch break :readProfileJson;
-                            email = email_owned.?;
-                        }
-                    }
-                    if (acct.object.get("organizationName")) |v| {
-                        if (v == .string) {
-                            org_owned = gpa.dupe(u8, v.string) catch break :readProfileJson;
-                            org = org_owned.?;
-                        }
-                    }
-                }
-            }
-        }
+        account = session.parseAccount(gpa, raw_buf[0..@intCast(n)]) catch break :readProfileJson;
     }
+
+    const email = account.email orelse "?";
+    const org = account.organization orelse "";
 
     display.section("Claude Code");
 
-    if (org.len == 0) {
-        display.row("Account", email);
-    } else {
-        const acct_str = try std.fmt.allocPrint(gpa, "{s} ({s})", .{ email, org });
-        defer gpa.free(acct_str);
-        display.row("Account", acct_str);
-    }
+    const acct_str = try session.accountLabel(gpa, email, org);
+    defer gpa.free(acct_str);
+    display.row("Account", acct_str);
 
-    const sub = if (oauth == .object)
-        if (oauth.object.get("subscriptionType")) |v| if (v == .string) v.string else "?" else "?"
-    else
-        "?";
-    display.row("Plan", sub);
+    display.row("Plan", session.oauthString(oauth, "subscriptionType"));
+    display.row("Rate limit", session.oauthString(oauth, "rateLimitTier"));
 
-    const rate = if (oauth == .object)
-        if (oauth.object.get("rateLimitTier")) |v| if (v == .string) v.string else "?" else "?"
-    else
-        "?";
-    display.row("Rate limit", rate);
-
-    const exp_ms: i64 = if (oauth == .object)
-        if (oauth.object.get("expiresAt")) |v| if (v == .integer) v.integer else 0 else 0
-    else
-        0;
-    const exp_str = try display.fmtExpiry(gpa, exp_ms);
+    const exp_str = try display.fmtExpiry(gpa, session.oauthInt(oauth, "expiresAt"));
     defer gpa.free(exp_str);
     display.row("Expires", exp_str);
 
@@ -586,17 +743,28 @@ fn printCodeSession(gpa: std.mem.Allocator, oauth: std.json.Value) !void {
         }
     }
 
-    const token_str = if (oauth == .object)
-        if (oauth.object.get("accessToken")) |v| if (v == .string) v.string else "?" else "?"
-    else
-        "?";
-    const preview_len = @min(token_str.len, 15);
-    const token_preview = try std.fmt.allocPrint(gpa, "{s}...", .{token_str[0..preview_len]});
+    const token_preview = try session.tokenPreview(gpa, session.oauthString(oauth, "accessToken"));
     defer gpa.free(token_preview);
     display.row("Token", token_preview);
 }
 
-fn cmdUpdate(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
+fn cmdUpdate(gpa: std.mem.Allocator, io: std.Io, verbose: bool, edge: bool) !void {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_path = platform.executablePath(&exe_buf) orelse {
+        display.err("could not determine executable path");
+        return error.ExePathFailed;
+    };
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_path = update.resolveExecutable(&real_buf, exe_path);
+    const kind = update.detectInstall(real_path);
+    if (kind != .standalone) {
+        const managed = if (edge) try update.managedEdgeMessage(gpa, kind) else try update.managedMessage(gpa, kind);
+        defer gpa.free(managed);
+        display.info(managed);
+        return;
+    }
+    if (edge) return updateEdge(gpa, io, real_path, verbose);
+
     display.info("Checking for updates...");
 
     const url = try std.fmt.allocPrint(
@@ -634,7 +802,7 @@ fn cmdUpdate(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
     else
         "";
 
-    const latest = std.mem.trimStart(u8, tag, "v");
+    const latest = version.trimTag(tag);
     if (latest.len == 0) {
         display.print(
             "❌  could not determine latest version — check https://github.com/{s}/releases\n",
@@ -643,96 +811,218 @@ fn cmdUpdate(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         return error.VersionUnknown;
     }
 
-    if (std.mem.eql(u8, latest, VERSION)) {
-        const msg = try std.fmt.allocPrint(gpa, "Already up to date (v{s})", .{VERSION});
-        defer gpa.free(msg);
-        display.ok(msg);
-        return;
+    switch (channel.stableDecision(channel.isEdge(channel.embedded_commit), latest, VERSION)) {
+        .already_current => {
+            const msg = try std.fmt.allocPrint(gpa, "Already up to date (v{s})", .{VERSION});
+            defer gpa.free(msg);
+            display.ok(msg);
+            return;
+        },
+        .stay_on_edge => {
+            const msg = try channel.edgeNotice(gpa, VERSION, channel.embedded_commit, latest);
+            defer gpa.free(msg);
+            display.info(msg);
+            return;
+        },
+        .install => {},
     }
 
     const update_msg = try std.fmt.allocPrint(gpa, "Update available: v{s} → v{s}", .{ VERSION, latest });
     defer gpa.free(update_msg);
     display.info(update_msg);
 
-    const arch = comptime if (@import("builtin").cpu.arch == .aarch64) "aarch64" else "x86_64";
-    const dl_url = try std.fmt.allocPrint(
-        gpa,
-        "https://github.com/{s}/releases/download/v{s}/csw-{s}-apple-darwin",
-        .{ GITHUB_REPO, latest, arch },
-    );
-    defer gpa.free(dl_url);
-
-    // Use /proc/self/exe on Linux or argv[0] fallback; on macOS use _NSGetExecutablePath via C
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe_path = blk: {
-        var size: u32 = @intCast(exe_buf.len);
-        if (std.c._NSGetExecutablePath(&exe_buf, &size) == 0) {
-            break :blk std.mem.sliceTo(&exe_buf, 0);
-        }
-        display.err("could not determine executable path");
-        return error.ExePathFailed;
+    var asset_buf: [64]u8 = undefined;
+    const asset = platform.releaseAsset(&asset_buf) catch {
+        platform.notSupported("csw update");
+        return error.UnsupportedPlatform;
     };
+    const base_url = try std.fmt.allocPrint(
+        gpa,
+        "https://github.com/{s}/releases/download/v{s}",
+        .{ GITHUB_REPO, latest },
+    );
+    defer gpa.free(base_url);
 
-    const dl_msg = try std.fmt.allocPrint(gpa, "Downloading to {s}...", .{exe_path});
+    const dl_msg = try std.fmt.allocPrint(gpa, "Downloading to {s}...", .{real_path});
     defer gpa.free(dl_msg);
     display.info(dl_msg);
 
     if (verbose) {
-        const url_msg = try std.fmt.allocPrint(gpa, "URL: {s}", .{dl_url});
+        const url_msg = try std.fmt.allocPrint(gpa, "URL: {s}/{s}", .{ base_url, asset });
         defer gpa.free(url_msg);
         display.info(url_msg);
     }
 
-    const tmp_path = try std.fmt.allocPrint(gpa, "{s}_update_tmp", .{exe_path});
-    defer gpa.free(tmp_path);
-
-    const dl_result = try std.process.run(gpa, io, .{
-        .argv = &.{ "curl", "-L", "--fail", "-o", tmp_path, dl_url },
-        .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(4096),
-    });
-    defer gpa.free(dl_result.stdout);
-    defer gpa.free(dl_result.stderr);
-
-    const dl_ok = switch (dl_result.term) {
-        .exited => |code| code == 0,
-        else => false,
+    update.applyUpdate(gpa, io, .{ .download = update.curlDownload }, real_path, base_url, asset) catch |e| {
+        reportUpdateFailure(e);
+        return e;
     };
-    if (!dl_ok) {
-        display.print(
-            "❌  download failed — check your connection or visit https://github.com/{s}/releases\n",
-            .{GITHUB_REPO},
-        );
-        return error.DownloadFailed;
-    }
-
-    const tmp_path_z = try gpa.dupeZ(u8, tmp_path);
-    defer gpa.free(tmp_path_z);
-    const exe_path_z = try gpa.dupeZ(u8, exe_path);
-    defer gpa.free(exe_path_z);
-    _ = std.c.chmod(tmp_path_z, 0o755);
-    if (std.c.rename(tmp_path_z, exe_path_z) != 0) return error.RenameFailed;
 
     const done_msg = try std.fmt.allocPrint(gpa, "Updated to v{s}", .{latest});
     defer gpa.free(done_msg);
     display.ok(done_msg);
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────────
-
-test "token preview truncado a 15 chars" {
-    const token = "sk-ant-oat01-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    const preview_len = @min(token.len, 15);
-    const preview = try std.fmt.allocPrint(std.testing.allocator, "{s}...", .{token[0..preview_len]});
-    defer std.testing.allocator.free(preview);
-    try std.testing.expectEqualStrings("sk-ant-oat01-AB...", preview);
-    try std.testing.expectEqual(@as(usize, 18), preview.len);
+fn reportUpdateFailure(e: anyerror) void {
+    switch (e) {
+        error.DownloadFailed => display.print(
+            "❌  download failed — check your connection or visit https://github.com/{s}/releases\n",
+            .{GITHUB_REPO},
+        ),
+        error.ChecksumsUnavailable => display.err("could not download SHA256SUMS for this release; the installed binary was left untouched"),
+        error.ChecksumMissing => display.err("this asset is not listed in SHA256SUMS; the installed binary was left untouched"),
+        error.ChecksumMismatch => display.err("checksum mismatch for the downloaded file; the installed binary was left untouched"),
+        error.EdgeCommitUnavailable => display.err("could not read EDGE_COMMIT from the edge release; the installed binary was left untouched"),
+        error.EdgeCommitInvalid => display.err("EDGE_COMMIT is not a full commit SHA; the installed binary was left untouched"),
+        else => display.err("could not replace the installed binary; it was left untouched"),
+    }
 }
 
-test "token mais curto que 15 não entra em pânico" {
-    const token = "short";
-    const preview_len = @min(token.len, 15);
-    const preview = try std.fmt.allocPrint(std.testing.allocator, "{s}...", .{token[0..preview_len]});
-    defer std.testing.allocator.free(preview);
-    try std.testing.expectEqualStrings("short...", preview);
+fn updateEdge(gpa: std.mem.Allocator, io: std.Io, real_path: []const u8, verbose: bool) !void {
+    var asset_buf: [64]u8 = undefined;
+    const asset = platform.releaseAsset(&asset_buf) catch {
+        platform.notSupported("csw update");
+        return error.UnsupportedPlatform;
+    };
+    const base_url = try channel.edgeBaseUrl(gpa, GITHUB_REPO);
+    defer gpa.free(base_url);
+
+    display.info("Checking the edge channel...");
+    if (verbose) {
+        const url_msg = try std.fmt.allocPrint(gpa, "URL: {s}/{s}", .{ base_url, asset });
+        defer gpa.free(url_msg);
+        display.info(url_msg);
+    }
+
+    const result = update.applyEdgeUpdate(gpa, io, .{ .download = update.curlDownload }, real_path, base_url, asset, channel.embedded_commit) catch |e| {
+        reportUpdateFailure(e);
+        return e;
+    };
+
+    switch (result.status) {
+        .current => {
+            const msg = try std.fmt.allocPrint(gpa, "Already on edge {s}", .{channel.shortSha(&result.commit)});
+            defer gpa.free(msg);
+            display.ok(msg);
+        },
+        .updated => {
+            const label = try channel.transitionLabel(gpa, VERSION, channel.embedded_commit, &result.commit);
+            defer gpa.free(label);
+            const msg = try std.fmt.allocPrint(gpa, "Updated to {s}", .{label});
+            defer gpa.free(msg);
+            display.ok(msg);
+            const notes = try channel.edgeNotesUrl(gpa, GITHUB_REPO);
+            defer gpa.free(notes);
+            const notes_msg = try std.fmt.allocPrint(gpa, "Notes: {s}", .{notes});
+            defer gpa.free(notes_msg);
+            display.info(notes_msg);
+        },
+    }
+}
+
+test "hasFlag finds --desktop after the command only" {
+    try std.testing.expect(hasFlag(&.{ "use", "work", "--desktop" }, DESKTOP_FLAG));
+    try std.testing.expect(hasFlag(&.{ "use", "--desktop", "work" }, DESKTOP_FLAG));
+    try std.testing.expect(!hasFlag(&.{ "use", "work" }, DESKTOP_FLAG));
+    try std.testing.expect(!hasFlag(&.{"--desktop"}, DESKTOP_FLAG));
+}
+
+test "parseOptions selects the products" {
+    const code = parseOptions(&.{ "use", "work" });
+    try std.testing.expect(code.code and !code.desktop);
+    const desk = parseOptions(&.{ "use", "work", "--desktop" });
+    try std.testing.expect(!desk.code and desk.desktop);
+    const both = parseOptions(&.{ "use", "--all", "work" });
+    try std.testing.expect(both.code and both.desktop);
+    const all_wins = parseOptions(&.{ "use", "--desktop", "--all" });
+    try std.testing.expect(all_wins.code and all_wins.desktop);
+}
+
+test "firstPositional skips the desktop flag" {
+    try std.testing.expectEqualStrings("work", firstPositional(&.{ "use", "--desktop", "work" }).?);
+    try std.testing.expectEqualStrings("work", firstPositional(&.{ "use", "work", "--desktop" }).?);
+    try std.testing.expectEqualStrings("work", firstPositional(&.{ "use", "--all", "work" }).?);
+    try std.testing.expect(firstPositional(&.{ "delete", "--desktop" }) == null);
+    try std.testing.expect(firstPositional(&.{"list"}) == null);
+}
+
+test "shellFlag selects fish syntax only for an explicit fish value" {
+    try std.testing.expectEqual(bind.Syntax.posix, shellFlag(&.{ "env", "--from-cwd" }));
+    try std.testing.expectEqual(bind.Syntax.fish, shellFlag(&.{ "env", "--from-cwd", "--shell", "fish" }));
+    try std.testing.expectEqual(bind.Syntax.posix, shellFlag(&.{ "env", "--from-cwd", "--shell", "zsh" }));
+    try std.testing.expectEqual(bind.Syntax.posix, shellFlag(&.{ "env", "--from-cwd", "--shell", "nushell" }));
+    try std.testing.expectEqual(bind.Syntax.posix, shellFlag(&.{ "env", "--from-cwd", "--shell" }));
+}
+
+test "secondPositional skips the product flags" {
+    try std.testing.expectEqualStrings("job", secondPositional(&.{ "rename", "work", "job" }).?);
+    try std.testing.expectEqualStrings("job", secondPositional(&.{ "rename", "--all", "work", "job" }).?);
+    try std.testing.expectEqualStrings("job", secondPositional(&.{ "rename", "work", "--desktop", "job" }).?);
+    try std.testing.expect(secondPositional(&.{ "rename", "work" }) == null);
+    try std.testing.expect(secondPositional(&.{ "rename", "work", "--all" }) == null);
+}
+
+test "commandPicksName covers the commands that take a profile" {
+    for ([_][]const u8{ "save", "use", "switch", "run", "desktop", "login", "env", "bind", "rename" }) |cmd| {
+        try std.testing.expect(commandPicksName(cmd));
+    }
+    for ([_][]const u8{ "new", "delete", "hook", "list", "whoami", "" }) |cmd| {
+        try std.testing.expect(!commandPicksName(cmd));
+    }
+}
+
+test "nameSource prefers the given name, then the picker, then usage" {
+    try std.testing.expectEqual(NameSource.given, nameSource("work", true, true));
+    try std.testing.expectEqual(NameSource.given, nameSource("work", false, false));
+    try std.testing.expectEqual(NameSource.pick, nameSource(null, true, true));
+    try std.testing.expectEqual(NameSource.usage, nameSource(null, true, false));
+    try std.testing.expectEqual(NameSource.usage, nameSource(null, false, true));
+}
+
+test "forwardedClaudeArgs drops the name and ignores a picked one" {
+    const with_args: []const []const u8 = &.{ "run", "work", "--", "-p", "hi" };
+    try std.testing.expectEqual(@as(usize, 3), forwardedClaudeArgs(with_args, true).len);
+    try std.testing.expectEqual(@as(usize, 0), forwardedClaudeArgs(with_args, false).len);
+    const bare: []const []const u8 = &.{ "run", "work" };
+    try std.testing.expectEqual(@as(usize, 0), forwardedClaudeArgs(bare, true).len);
+    const none: []const []const u8 = &.{"run"};
+    try std.testing.expectEqual(@as(usize, 0), forwardedClaudeArgs(none, false).len);
+}
+
+test "every command dispatched by run is in the command table" {
+    const source = @embedFile("main.zig");
+    const needle = "std.mem.eql(u8, cmd, \"";
+    var rest: []const u8 = source;
+    var checked: usize = 0;
+    while (std.mem.indexOf(u8, rest, needle)) |at| {
+        const start = at + needle.len;
+        const end = std.mem.indexOfScalarPos(u8, rest, start, '"').?;
+        const name = rest[start..end];
+        rest = rest[end..];
+        if (name.len == 0 or name[0] == '-') continue;
+        try std.testing.expect(commands.find(name) != null);
+        checked += 1;
+    }
+    try std.testing.expect(checked >= commands.all.len);
+}
+
+test "every command in the table is dispatched by run" {
+    const source = @embedFile("main.zig");
+    for (commands.all) |command| {
+        const literal = try std.fmt.allocPrint(std.testing.allocator, "std.mem.eql(u8, cmd, \"{s}\")", .{command.name});
+        defer std.testing.allocator.free(literal);
+        try std.testing.expect(std.mem.indexOf(u8, source, literal) != null);
+    }
+}
+
+test "migratesLayout skips text-only commands, doctor and the hook helper" {
+    try std.testing.expect(migratesLayout(&.{"list"}));
+    try std.testing.expect(migratesLayout(&.{ "use", "work" }));
+    try std.testing.expect(migratesLayout(&.{"_profiles"}));
+    try std.testing.expect(migratesLayout(&.{}));
+    try std.testing.expect(migratesLayout(&.{ "env", "work" }));
+    try std.testing.expect(!migratesLayout(&.{ "env", "--from-cwd" }));
+    try std.testing.expect(!migratesLayout(&.{ "hook", "zsh" }));
+    try std.testing.expect(!migratesLayout(&.{"doctor"}));
+    try std.testing.expect(!migratesLayout(&.{"--version"}));
 }

@@ -3,4 +3,5 @@
 # Zig build outputs
 zig-out/
 .zig-cache/
-.zig-global-cache/
+.context/
+.cache/

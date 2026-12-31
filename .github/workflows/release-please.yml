@@ -16,42 +16,31 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@v5
         id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: .github/release-please-config.json
           manifest-file: .github/.release-please-manifest.json
 
-  build:
+  assets:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
-    strategy:
-      matrix:
-        include:
-          - runner: macos-latest
-            arch: aarch64
-          - runner: macos-13
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-assets.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+      publish: true
 
-      - name: Install Zig 0.16.0
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.16.0"
-
-      - name: Build
-        run: |
-          zig build -Doptimize=ReleaseSmall
-          strip zig-out/bin/csw
-
-      - name: Upload binary to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cp zig-out/bin/csw "zig-out/bin/csw-${{ matrix.arch }}-apple-darwin"
-          gh release upload ${{ needs.release-please.outputs.tag_name }} \
-            "zig-out/bin/csw-${{ matrix.arch }}-apple-darwin" \
-            --repo ${{ github.repository }}
+  finalize:
+    needs: [release-please, assets]
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/release-finalize.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+    secrets: inherit

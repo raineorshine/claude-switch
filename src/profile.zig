@@ -1,22 +1,32 @@
-//! profile.zig — gerenciamento de perfis
+//! profile.zig — profile management
 
 const std = @import("std");
+const credentials = @import("credentials.zig");
 const desktop = @import("desktop.zig");
 const display = @import("display.zig");
+const isolated = @import("isolated.zig");
 const keychain = @import("keychain.zig");
+const layout = @import("layout.zig");
 const paths = @import("paths.zig");
+const picker = @import("picker.zig");
+const platform = @import("platform.zig");
+const session = @import("session.zig");
+const share = @import("share.zig");
 const skills = @import("skills.zig");
-const plugins = @import("plugins.zig");
+const testutil = @import("testutil.zig");
 
-const c = @cImport({
-    @cInclude("dirent.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c");
 
-const KEYCHAIN_CODE = "Claude Code-credentials";
-const KC_PROFILE_CODE = "csw-code-";
+const KEYCHAIN_CODE = credentials.DEFAULT_SERVICE;
 
-// ── API pública ───────────────────────────────────────────────────────────────
+/// Which products a command acts on. Claude Code is the default; `--desktop`
+/// selects Claude Desktop only and `--all` selects both.
+pub const Options = struct {
+    code: bool = true,
+    desktop: bool = false,
+
+    pub const both: Options = .{ .code = true, .desktop = true };
+};
 
 pub fn list(gpa: std.mem.Allocator) ![]const []const u8 {
     const h = try paths.home(gpa);
@@ -36,28 +46,35 @@ pub fn profileJsonEmail(gpa: std.mem.Allocator, name: []const u8) !?[]const u8 {
     return profileJsonEmailIn(gpa, h, name);
 }
 
-pub fn cmdSave(gpa: std.mem.Allocator, io: std.Io, name: []const u8) !void {
+pub fn cmdSave(gpa: std.mem.Allocator, io: std.Io, name: []const u8, opts: Options) !void {
     const h = try paths.home(gpa);
     defer gpa.free(h);
 
-    var c_token: ?[]const u8 = null;
-    var c_acct: []const u8 = "";
-    if (keychain.get(gpa, io, KEYCHAIN_CODE)) |token| {
-        display.info("Reading Claude Code session...");
-        c_token = token;
-        c_acct = keychain.getAccount(gpa, io, KEYCHAIN_CODE);
-    } else |_| {
-        display.info("Claude Code not available — skipping.");
-    }
-    defer if (c_token) |t| gpa.free(t);
-    defer if (c_acct.len > 0) gpa.free(c_acct);
+    if (!opts.code) try requireProfileIn(gpa, h, name);
+    if (opts.code) try saveCodeIn(gpa, io, h, name);
+    if (opts.desktop) try saveDesktopIn(gpa, h, name);
+}
 
+fn requireProfileIn(gpa: std.mem.Allocator, base: []const u8, name: []const u8) !void {
+    const p_json = try paths.profileJsonIn(gpa, base, name);
+    defer gpa.free(p_json);
+    if (desktop.pathExists(gpa, p_json)) return;
+    display.print("❌  Profile '{s}' not found. Use: csw save {s}\n", .{ name, name });
+    return error.ProfileNotFound;
+}
+
+fn saveCodeIn(gpa: std.mem.Allocator, io: std.Io, h: []const u8, name: []const u8) !void {
+    const cur = try currentIn(gpa, h);
+    defer if (cur) |cur_owned| gpa.free(cur_owned);
+    const live_is_profile = cur == null or std.mem.eql(u8, cur.?, name);
+
+    if (comptime platform.supports_keychain) display.info("Reading Claude Code session...");
     try migrateToProfileIn(gpa, io, h, name);
 
-    if (c_token) |token| {
-        const svc = try std.fmt.allocPrint(gpa, "{s}{s}", .{ KC_PROFILE_CODE, name });
-        defer gpa.free(svc);
-        try keychain.set(gpa, io, svc, c_acct, token);
+    if (comptime platform.supports_keychain) {
+        var found = try credentials.capture(gpa, io, h, name, KEYCHAIN_CODE, live_is_profile);
+        if (!found and !live_is_profile) found = try credentials.capture(gpa, io, h, name, KEYCHAIN_CODE, true);
+        if (!found) display.info("Claude Code not available — skipping.");
     }
 
     const msg = try std.fmt.allocPrint(gpa, "Profile '{s}' saved", .{name});
@@ -65,75 +82,80 @@ pub fn cmdSave(gpa: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     display.ok(msg);
 }
 
-pub fn cmdUse(gpa: std.mem.Allocator, io: std.Io, name: []const u8) !void {
+fn saveDesktopIn(gpa: std.mem.Allocator, base: []const u8, name: []const u8) !void {
+    try desktop.migrateIn(gpa, base);
+    if (try desktop.adoptOwnerIn(gpa, base, name)) {
+        const msg = try std.fmt.allocPrint(gpa, "Claude Desktop data assigned to '{s}'", .{name});
+        defer gpa.free(msg);
+        display.ok(msg);
+        return;
+    }
+    const owner = (try desktop.ownerIn(gpa, base)) orelse {
+        display.info("No Claude Desktop data found to assign");
+        return;
+    };
+    defer gpa.free(owner);
+    const same = std.mem.eql(u8, owner, name);
+    const msg = if (same)
+        try std.fmt.allocPrint(gpa, "Claude Desktop data is already assigned to '{s}'", .{name})
+    else
+        try std.fmt.allocPrint(gpa, "Claude Desktop belongs to '{s}'; use: csw use {s} --desktop", .{ owner, name });
+    defer gpa.free(msg);
+    if (same) display.ok(msg) else display.info(msg);
+}
+
+pub fn cmdUse(gpa: std.mem.Allocator, io: std.Io, name: []const u8, opts: Options) !void {
     const h = try paths.home(gpa);
     defer gpa.free(h);
 
-    const p_json = try paths.profileJsonIn(gpa, h, name);
-    defer gpa.free(p_json);
-
-    if (!desktop.pathExists(gpa, p_json)) {
-        display.print("❌  Profile '{s}' not found. Use: csw save {s}\n", .{ name, name });
-        return error.ProfileNotFound;
-    }
-
-    const shared_source = try skills.sourceForIn(gpa, h, name);
-    defer if (shared_source) |source| gpa.free(source);
-    if (shared_source) |source| {
-        const plugin_result = plugins.syncIn(gpa, io, h, source, name) catch |err| {
-            display.print("❌  Could not sync plugins into '{s}': {s}. Profile was not switched.\n", .{ name, @errorName(err) });
-            return err;
-        };
-        if (plugin_result.installed + plugin_result.updated + plugin_result.toggled > 0) {
-            display.print("Synced plugins into '{s}' ({d} installed, {d} updated, {d} enabled states matched)\n", .{ name, plugin_result.installed, plugin_result.updated, plugin_result.toggled });
-        }
-    }
-
-    const shared_count = skills.syncIn(gpa, h, name) catch |err| blk: {
-        display.print("⚠️  Could not refresh shared skills for '{s}': {s}\n", .{ name, @errorName(err) });
-        break :blk 0;
-    };
-    if (shared_count > 0) display.print("Linked {d} new local skills into '{s}'\n", .{ shared_count, name });
+    try requireProfileIn(gpa, h, name);
+    // Before anything is switched or quit, so a failed plugin install changes nothing.
+    if (opts.code) try share.refreshIn(gpa, io, h, name);
 
     const cur = try currentIn(gpa, h);
     defer if (cur) |cur_owned| gpa.free(cur_owned);
+    if (cur) |c_name| _ = try desktop.adoptOwnerIn(gpa, h, c_name);
+
+    if (opts.code) try useCodeIn(gpa, io, h, name, cur);
+    if (opts.desktop) try useDesktopIn(gpa, io, h, name, cur);
+}
+
+fn useCodeIn(gpa: std.mem.Allocator, io: std.Io, h: []const u8, name: []const u8, cur: ?[]const u8) !void {
     if (cur) |c_name| {
         if (!std.mem.eql(u8, c_name, name)) {
             const msg = try std.fmt.allocPrint(gpa, "Auto-saving current profile '{s}' before switching...", .{c_name});
             defer gpa.free(msg);
             display.info(msg);
-            try cmdSave(gpa, io, c_name);
+            try saveCodeIn(gpa, io, h, c_name);
         }
     }
 
-    const svc = try std.fmt.allocPrint(gpa, "{s}{s}", .{ KC_PROFILE_CODE, name });
-    defer gpa.free(svc);
-
-    const c_token = keychain.get(gpa, io, svc) catch null;
-    defer if (c_token) |t| gpa.free(t);
-    const c_acct = keychain.getAccount(gpa, io, svc);
-    defer gpa.free(c_acct);
-
-    desktop.quit(gpa, io);
-    const has_desktop = desktop.hasData(gpa, name);
-
-    if (c_token) |token| {
+    if (try credentials.activate(gpa, io, h, name, KEYCHAIN_CODE)) {
         const msg = try std.fmt.allocPrint(gpa, "Switching Claude Code → {s}", .{name});
         defer gpa.free(msg);
         display.info(msg);
-        try keychain.set(gpa, io, KEYCHAIN_CODE, c_acct, token);
     }
 
     try switchLinksIn(gpa, h, name);
-    try desktop.swap(gpa, cur, name);
-    if (has_desktop) desktop.launch(gpa, io);
 
     const msg = try std.fmt.allocPrint(gpa, "Switched to '{s}'", .{name});
     defer gpa.free(msg);
     display.ok(msg);
 }
 
-pub fn cmdNew(gpa: std.mem.Allocator, io: std.Io, name: []const u8) !void {
+fn useDesktopIn(gpa: std.mem.Allocator, io: std.Io, h: []const u8, name: []const u8, cur: ?[]const u8) !void {
+    try isolated.refuseWhenOpen(gpa, io, h, name);
+    try desktop.quitForSwap(gpa, io);
+    const has_desktop = desktop.hasData(gpa, name);
+    try desktop.swap(gpa, cur, name);
+    if (has_desktop) desktop.launch(gpa, io);
+
+    const msg = try std.fmt.allocPrint(gpa, "Claude Desktop switched to '{s}'", .{name});
+    defer gpa.free(msg);
+    display.ok(msg);
+}
+
+pub fn cmdNew(gpa: std.mem.Allocator, io: std.Io, name: []const u8, opts: Options) !void {
     const h = try paths.home(gpa);
     defer gpa.free(h);
 
@@ -141,18 +163,22 @@ pub fn cmdNew(gpa: std.mem.Allocator, io: std.Io, name: []const u8) !void {
     defer gpa.free(p_json);
     const p_dir = try paths.profileDirIn(gpa, h, name);
     defer gpa.free(p_dir);
+    const legacy_json = try paths.legacyProfileJsonIn(gpa, h, name);
+    defer gpa.free(legacy_json);
 
-    if (desktop.pathExists(gpa, p_json) or desktop.pathExists(gpa, p_dir)) {
+    if (desktop.pathExists(gpa, p_dir) or desktop.pathExists(gpa, legacy_json)) {
         display.print("❌  Profile '{s}' files already exist. Use: csw use {s}\n", .{ name, name });
         return error.ProfileAlreadyExists;
     }
 
-    try ensureCurrentSavedIn(gpa, io, h);
-    desktop.quit(gpa, io);
+    if (opts.code) try ensureCurrentSavedIn(gpa, io, h);
+    const previous = try currentIn(gpa, h);
+    defer if (previous) |p| gpa.free(p);
+    if (previous) |p| _ = try desktop.adoptOwnerIn(gpa, h, p);
 
-    // Create empty profile JSON
+    try desktop.mkdirAllC(gpa, p_dir);
     {
-        const p_json_z = try gpa.dupeZ(u8, p_json);
+        const p_json_z = try gpa.dupeSentinel(u8, p_json, 0);
         defer gpa.free(p_json_z);
         const fd = std.c.open(p_json_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
         if (fd < 0) return error.CreateFileFailed;
@@ -160,43 +186,45 @@ pub fn cmdNew(gpa: std.mem.Allocator, io: std.Io, name: []const u8) !void {
         _ = std.c.close(fd);
     }
 
-    try desktop.mkdirAllC(gpa, p_dir);
-    keychain.delete(gpa, io, KEYCHAIN_CODE) catch {};
+    if (opts.code) {
+        if (previous) |p| _ = try credentials.capture(gpa, io, h, p, KEYCHAIN_CODE, true);
+        keychain.delete(gpa, io, KEYCHAIN_CODE) catch {};
+        try switchLinksIn(gpa, h, name);
+    }
+    if (opts.desktop) {
+        try desktop.quitForSwap(gpa, io);
+        try desktop.swap(gpa, previous, name);
+    }
 
-    const cur_name = try currentIn(gpa, h);
-    defer if (cur_name) |cn| gpa.free(cn);
-
-    try switchLinksIn(gpa, h, name);
-    try desktop.swap(gpa, cur_name, name);
-
-    const ok_msg = try std.fmt.allocPrint(gpa, "Profile '{s}' created and activated.", .{name});
+    const ok_msg = if (opts.code)
+        try std.fmt.allocPrint(gpa, "Profile '{s}' created and activated.", .{name})
+    else
+        try std.fmt.allocPrint(gpa, "Profile '{s}' created; Claude Desktop is on it.", .{name});
     defer gpa.free(ok_msg);
     display.ok(ok_msg);
+
+    const login_hint: []const u8 = if (opts.code and opts.desktop)
+        "`claude auth login` and log in on Claude Desktop"
+    else if (opts.code)
+        "`claude auth login`"
+    else
+        "log in on Claude Desktop";
     const info_msg = try std.fmt.allocPrint(
         gpa,
-        "Now run: `claude auth login` and/or login on Claude Desktop\n  When you are done, run: `csw save {s}`\n",
-        .{name},
+        "Now run: {s}\n  When you are done, run: `csw save {s}{s}`\n",
+        .{ login_hint, name, flagSuffix(opts) },
     );
     defer gpa.free(info_msg);
     display.info(info_msg);
 }
 
-pub fn cmdShare(gpa: std.mem.Allocator, io: std.Io, source: []const u8, target: []const u8) !void {
-    const h = try paths.home(gpa);
-    defer gpa.free(h);
-    const count = try skills.shareIn(gpa, h, source, target);
-    const plugin_result = try plugins.syncIn(gpa, io, h, source, target);
-    display.print("Sharing local skills and plugins from '{s}' to '{s}' ({d} new skill links, {d} plugins installed, {d} updated, {d} enabled states matched). Future additions sync when you switch to '{s}'.\n", .{ source, target, count, plugin_result.installed, plugin_result.updated, plugin_result.toggled, target });
+pub fn flagSuffix(opts: Options) []const u8 {
+    if (opts.code and opts.desktop) return " --all";
+    if (opts.desktop) return " --desktop";
+    return "";
 }
 
-pub fn cmdUnshare(gpa: std.mem.Allocator, target: []const u8) !void {
-    const h = try paths.home(gpa);
-    defer gpa.free(h);
-    const count = try skills.unshareIn(gpa, h, target);
-    display.print("Stopped sharing skills and plugins into '{s}' ({d} shared skill links removed). Installed plugins remain in the profile.\n", .{ target, count });
-}
-
-pub fn cmdDelete(gpa: std.mem.Allocator, io: std.Io, name_opt: ?[]const u8) !void {
+pub fn cmdDelete(gpa: std.mem.Allocator, io: std.Io, name_opt: ?[]const u8, opts: Options) !void {
     const h = try paths.home(gpa);
     defer gpa.free(h);
 
@@ -210,7 +238,7 @@ pub fn cmdDelete(gpa: std.mem.Allocator, io: std.Io, name_opt: ?[]const u8) !voi
             display.err("No profiles saved yet.");
             return error.NoProfiles;
         }
-        const chosen = try fuzzyPick(gpa, io, profiles, "Delete profile > ");
+        const chosen = try fuzzyPick(gpa, io, h, profiles, "Delete profile > ");
         break :blk chosen orelse {
             display.err("No profile selected");
             return error.NoneSelected;
@@ -218,75 +246,85 @@ pub fn cmdDelete(gpa: std.mem.Allocator, io: std.Io, name_opt: ?[]const u8) !voi
     };
     defer gpa.free(name);
 
-    const p_json = try paths.profileJsonIn(gpa, h, name);
-    defer gpa.free(p_json);
     const p_dir = try paths.profileDirIn(gpa, h, name);
     defer gpa.free(p_dir);
     const d_dir = try paths.desktopProfileDirIn(gpa, h, name);
     defer gpa.free(d_dir);
 
-    if (!desktop.pathExists(gpa, p_json) and !desktop.pathExists(gpa, p_dir)) {
+    const desktop_owner = try desktop.ownerIn(gpa, h);
+    defer if (desktop_owner) |o| gpa.free(o);
+    const owns_desktop = desktop_owner != null and std.mem.eql(u8, desktop_owner.?, name);
+
+    const has_code = desktop.pathExists(gpa, p_dir);
+    const has_desktop = desktop.pathExists(gpa, d_dir) or owns_desktop;
+    if (!(opts.code and has_code) and !(opts.desktop and has_desktop)) {
         display.print("❌  Profile '{s}' not found\n", .{name});
         return error.ProfileNotFound;
     }
 
-    const profiles = try listIn(gpa, h);
-    defer {
-        for (profiles) |p| gpa.free(p);
-        gpa.free(profiles);
-    }
-    for (profiles) |p| {
-        if (std.mem.eql(u8, p, name)) continue;
-        const source = try skills.sourceForIn(gpa, h, p);
-        defer if (source) |s| gpa.free(s);
-        if (source) |s| {
-            if (std.mem.eql(u8, s, name)) {
-                display.print("❌  Profile '{s}' supplies shared skills and plugins to '{s}'. Run `csw unshare {s}` first.\n", .{ name, p, p });
-                return error.ProfileHasSharedSkillsDependents;
-            }
-        }
+    if (opts.code and has_code) try refuseWhenSharedIn(gpa, h, name);
+    if (opts.desktop) try isolated.refuseWhenOpen(gpa, io, h, name);
+    if (opts.code) try deleteCodeIn(gpa, io, h, name, p_dir);
+    if (opts.desktop) try deleteDesktopIn(gpa, io, h, d_dir, owns_desktop);
+    if (!opts.desktop and desktop.pathExists(gpa, d_dir)) {
+        display.info("Claude Desktop data kept; use --desktop to remove it");
     }
 
-    const cj = try paths.claudeJsonIn(gpa, h);
-    defer gpa.free(cj);
-
-    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const is_active = blk: {
-        const n = desktop.readLinkC(gpa, cj, &link_buf) catch break :blk false;
-        break :blk std.mem.eql(u8, link_buf[0..n], p_json);
-    };
-
-    if (is_active) {
-        desktop.quit(gpa, io);
-        keychain.delete(gpa, io, KEYCHAIN_CODE) catch {};
-        const links = [_][]const u8{
-            try paths.claudeJsonIn(gpa, h),
-            try paths.claudeDirIn(gpa, h),
-            try paths.desktopDirIn(gpa, h),
-        };
-        defer for (links) |l| gpa.free(l);
-        for (links) |l| {
-            if (desktop.isSymlink(gpa, l)) desktop.deletePathC(gpa, l);
-        }
-    }
-
-    const svc = try std.fmt.allocPrint(gpa, "{s}{s}", .{ KC_PROFILE_CODE, name });
-    defer gpa.free(svc);
-    keychain.delete(gpa, io, svc) catch {};
-
-    if (desktop.pathExists(gpa, p_json)) desktop.deletePathC(gpa, p_json);
-    if (desktop.pathExists(gpa, p_dir)) try deleteTreeC(gpa, io, p_dir);
-    if (desktop.pathExists(gpa, d_dir)) try deleteTreeC(gpa, io, d_dir);
-
-    const msg = try std.fmt.allocPrint(gpa, "Profile '{s}' deleted", .{name});
+    const msg = if (opts.code)
+        try std.fmt.allocPrint(gpa, "Profile '{s}' deleted", .{name})
+    else
+        try std.fmt.allocPrint(gpa, "Claude Desktop data for '{s}' removed", .{name});
     defer gpa.free(msg);
     display.ok(msg);
 }
 
-pub fn cmdList(gpa: std.mem.Allocator, io: std.Io) !void {
+/// Refuses to delete a profile that another profile shares skills and plugins from.
+fn refuseWhenSharedIn(gpa: std.mem.Allocator, base: []const u8, name: []const u8) !void {
+    const profiles = try listIn(gpa, base);
+    defer {
+        for (profiles) |p| gpa.free(p);
+        gpa.free(profiles);
+    }
+    const dependent = (try skills.dependentIn(gpa, base, profiles, name)) orelse return;
+    defer gpa.free(dependent);
+    display.print("❌  '{s}' shares skills and plugins from '{s}'. Run `csw unshare {s}` first.\n", .{ dependent, name, dependent });
+    return error.ProfileIsShared;
+}
+
+fn deleteCodeIn(gpa: std.mem.Allocator, io: std.Io, h: []const u8, name: []const u8, p_dir: []const u8) !void {
+    const active = try currentIn(gpa, h);
+    defer if (active) |a| gpa.free(a);
+    const is_active = active != null and std.mem.eql(u8, active.?, name);
+
+    if (is_active) {
+        keychain.delete(gpa, io, KEYCHAIN_CODE) catch {};
+        const cj = try paths.claudeJsonIn(gpa, h);
+        defer gpa.free(cj);
+        const cd = try paths.claudeDirIn(gpa, h);
+        defer gpa.free(cd);
+        for ([_][]const u8{ cj, cd }) |l| {
+            if (desktop.isSymlink(gpa, l)) desktop.deletePathC(gpa, l);
+        }
+    }
+
+    try credentials.forget(gpa, io, h, name);
+
+    if (desktop.pathExists(gpa, p_dir)) try deleteTreeC(gpa, io, p_dir);
+}
+
+fn deleteDesktopIn(gpa: std.mem.Allocator, io: std.Io, h: []const u8, d_dir: []const u8, owns_desktop: bool) !void {
+    if (owns_desktop) try desktop.quitForSwap(gpa, io);
+    const dd = try paths.desktopDirIn(gpa, h);
+    defer gpa.free(dd);
+    if (desktop.isSymlink(gpa, dd)) desktop.deletePathC(gpa, dd);
+    if (owns_desktop) desktop.clearOwnerIn(gpa, h);
+    if (desktop.pathExists(gpa, d_dir)) try deleteTreeC(gpa, io, d_dir);
+}
+
+pub fn cmdList(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const h = try paths.home(gpa);
     defer gpa.free(h);
-    try ensureCurrentSavedIn(gpa, io, h);
+    if (opts.code) try ensureCurrentSavedIn(gpa, io, h);
 
     const profiles = try listIn(gpa, h);
     defer {
@@ -301,18 +339,44 @@ pub fn cmdList(gpa: std.mem.Allocator, io: std.Io) !void {
 
     const active = try currentIn(gpa, h);
     defer if (active) |a| gpa.free(a);
+    const desktop_owner = try desktop.ownerIn(gpa, h);
+    defer if (desktop_owner) |o| gpa.free(o);
 
     for (profiles) |p| {
-        const marker: []const u8 = if (active != null and std.mem.eql(u8, p, active.?)) "  ◀" else "";
-        display.print("  • {s}{s}\n", .{ p, marker });
+        const is_code = active != null and std.mem.eql(u8, p, active.?);
+        const is_desktop = desktop_owner != null and std.mem.eql(u8, p, desktop_owner.?);
+        display.print("  • {s}{s}\n", .{ p, listMarker(is_code, is_desktop, opts) });
     }
 }
 
-pub fn cmdPick(gpa: std.mem.Allocator, io: std.Io) !void {
+pub fn listMarker(is_code: bool, is_desktop: bool, show: Options) []const u8 {
+    const code = show.code and is_code;
+    const desk = show.desktop and is_desktop;
+    if (!(show.code and show.desktop)) return if (code or desk) "  ◀" else "";
+    if (code and desk) return "  ◀ code, desktop";
+    if (code) return "  ◀ code";
+    if (desk) return "  ◀ desktop";
+    return "";
+}
+
+pub fn cmdPick(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
+    if (try pickName(gpa, io, "Pick profile > ")) |chosen| {
+        defer gpa.free(chosen);
+        try cmdUse(gpa, io, chosen, opts);
+    }
+}
+
+/// Lets the user choose a saved profile. Returns null when the picker is
+/// cancelled and `error.NoProfiles` when there is nothing to choose from.
+/// Caller frees the name.
+pub fn pickName(gpa: std.mem.Allocator, io: std.Io, prompt: []const u8) !?[]const u8 {
     const h = try paths.home(gpa);
     defer gpa.free(h);
+    return pickNameIn(gpa, io, h, prompt);
+}
 
-    const profiles = try listIn(gpa, h);
+pub fn pickNameIn(gpa: std.mem.Allocator, io: std.Io, base: []const u8, prompt: []const u8) !?[]const u8 {
+    const profiles = try listIn(gpa, base);
     defer {
         for (profiles) |p| gpa.free(p);
         gpa.free(profiles);
@@ -323,19 +387,18 @@ pub fn cmdPick(gpa: std.mem.Allocator, io: std.Io) !void {
         return error.NoProfiles;
     }
 
-    if (try fuzzyPick(gpa, io, profiles, "Pick profile > ")) |chosen| {
-        defer gpa.free(chosen);
-        try cmdUse(gpa, io, chosen);
-    }
+    return fuzzyPick(gpa, io, base, profiles, prompt);
 }
 
-pub fn cmdLogoutAll(gpa: std.mem.Allocator, io: std.Io) !void {
+pub fn cmdLogoutAll(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const h = try paths.home(gpa);
     defer gpa.free(h);
 
-    display.info("Removing Claude Code keychain entry...");
-    keychain.delete(gpa, io, KEYCHAIN_CODE) catch {};
-    desktop.quit(gpa, io);
+    if (opts.code) {
+        if (comptime platform.supports_keychain) display.info("Removing Claude Code keychain entry...");
+        keychain.delete(gpa, io, KEYCHAIN_CODE) catch {};
+    }
+    if (opts.desktop) desktop.quit(gpa, io);
 
     const links = [_][]const u8{
         try paths.claudeJsonIn(gpa, h),
@@ -344,19 +407,23 @@ pub fn cmdLogoutAll(gpa: std.mem.Allocator, io: std.Io) !void {
     };
     defer for (links) |l| gpa.free(l);
 
-    for (links) |l| {
-        if (desktop.isSymlink(gpa, l)) {
+    const selected = [_]bool{ opts.code, opts.code, opts.desktop };
+    for (links, selected) |l, on| {
+        if (on and desktop.isSymlink(gpa, l)) {
             const msg = try std.fmt.allocPrint(gpa, "Removing symlink {s}", .{l});
             defer gpa.free(msg);
             display.info(msg);
             desktop.deletePathC(gpa, l);
         }
     }
-    display.ok("Logged out of all accounts. Symlinks removed.");
+    if (opts.code) {
+        display.ok("Logged out of all accounts. Symlinks removed.");
+    } else {
+        display.ok("Claude Desktop closed.");
+    }
 }
 
-// ── Helpers internos (pub para testes) ───────────────────────────────────────
-
+/// Profiles on disk: every `~/.claude.<name>/` directory that holds a `.claude.json`.
 pub fn listIn(gpa: std.mem.Allocator, base: []const u8) ![]const []const u8 {
     var results: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -364,22 +431,23 @@ pub fn listIn(gpa: std.mem.Allocator, base: []const u8) ![]const []const u8 {
         results.deinit(gpa);
     }
 
-    const base_z = try gpa.dupeZ(u8, base);
+    const base_z = try gpa.dupeSentinel(u8, base, 0);
     defer gpa.free(base_z);
 
-    const dir_handle = c.opendir(base_z) orelse return results.toOwnedSlice(gpa);
-    defer _ = c.closedir(dir_handle);
+    const dir_handle = std.c.opendir(base_z) orelse return results.toOwnedSlice(gpa);
+    defer _ = std.c.closedir(dir_handle);
 
-    while (c.readdir(dir_handle)) |entry| {
-        const full = entry.*.d_name;
+    const prefix = ".claude.";
+    while (std.c.readdir(dir_handle)) |entry| {
+        const full = entry.*.name;
         const end = std.mem.indexOfScalar(u8, &full, 0) orelse full.len;
         const name = full[0..end];
-        if (!std.mem.startsWith(u8, name, ".claude.")) continue;
-        if (!std.mem.endsWith(u8, name, ".json")) continue;
-        const min_len = ".claude.".len + ".json".len;
-        if (name.len <= min_len) continue;
-        const stem = name[".claude.".len .. name.len - ".json".len];
-        try results.append(gpa, try gpa.dupe(u8, stem));
+        if (!std.mem.startsWith(u8, name, prefix) or name.len == prefix.len) continue;
+
+        const config = try std.fs.path.join(gpa, &.{ base, name, paths.CONFIG_FILE });
+        defer gpa.free(config);
+        if (!desktop.pathExists(gpa, config)) continue;
+        try results.append(gpa, try gpa.dupe(u8, name[prefix.len..]));
     }
 
     const result = try results.toOwnedSlice(gpa);
@@ -391,27 +459,16 @@ pub fn listIn(gpa: std.mem.Allocator, base: []const u8) ![]const []const u8 {
     return result;
 }
 
+/// The active profile: the one `~/.claude` is linked to.
 pub fn currentIn(gpa: std.mem.Allocator, base: []const u8) !?[]const u8 {
-    const link = try paths.claudeJsonIn(gpa, base);
-    defer gpa.free(link);
-
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = desktop.readLinkC(gpa, link, &buf) catch return null;
-    const target = buf[0..n];
-
-    const fname = std.fs.path.basename(target);
-    if (!std.mem.startsWith(u8, fname, ".claude.")) return null;
-    if (!std.mem.endsWith(u8, fname, ".json")) return null;
-    const stem = fname[".claude.".len .. fname.len - ".json".len];
-    if (stem.len == 0) return null;
-    return @as(?[]const u8, try gpa.dupe(u8, stem));
+    return layout.activeIn(gpa, base);
 }
 
 pub fn profileJsonEmailIn(gpa: std.mem.Allocator, base: []const u8, name: []const u8) !?[]const u8 {
     const path = try paths.profileJsonIn(gpa, base, name);
     defer gpa.free(path);
 
-    const path_z = try gpa.dupeZ(u8, path);
+    const path_z = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(path_z);
 
     const fd = std.c.open(path_z, .{}, @as(std.c.mode_t, 0));
@@ -423,15 +480,7 @@ pub fn profileJsonEmailIn(gpa: std.mem.Allocator, base: []const u8, name: []cons
     if (n <= 0) return null;
     const content = buf[0..@intCast(n)];
 
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, content, .{}) catch return null;
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return null;
-    const oauth = parsed.value.object.get("oauthAccount") orelse return null;
-    if (oauth != .object) return null;
-    const email = oauth.object.get("emailAddress") orelse return null;
-    if (email != .string) return null;
-    return @as(?[]const u8, try gpa.dupe(u8, email.string));
+    return session.emailFromClaudeJson(gpa, content);
 }
 
 pub fn switchLinkIn(gpa: std.mem.Allocator, link: []const u8, target: []const u8, ensure_dir: bool) !void {
@@ -448,13 +497,15 @@ pub fn switchLinkIn(gpa: std.mem.Allocator, link: []const u8, target: []const u8
         return error.NotASymlink;
     }
 
-    const target_z = try gpa.dupeZ(u8, target);
+    const target_z = try gpa.dupeSentinel(u8, target, 0);
     defer gpa.free(target_z);
-    const link_z = try gpa.dupeZ(u8, link);
+    const link_z = try gpa.dupeSentinel(u8, link, 0);
     defer gpa.free(link_z);
     if (std.c.symlink(target_z, link_z) != 0) return error.SymlinkFailed;
 }
 
+/// Makes `name` the active profile. Only `~/.claude` is switched: `~/.claude.json`
+/// is a link through it, so the two always move together.
 pub fn switchLinksIn(gpa: std.mem.Allocator, base: []const u8, name: []const u8) !void {
     const p_json = try paths.profileJsonIn(gpa, base, name);
     defer gpa.free(p_json);
@@ -465,20 +516,23 @@ pub fn switchLinksIn(gpa: std.mem.Allocator, base: []const u8, name: []const u8)
         display.print("❌  Profile config not found: {s}\nRun: csw new {s}\n", .{ p_json, name });
         return error.ProfileNotFound;
     }
-    if (!desktop.pathExists(gpa, p_dir)) {
-        display.print("❌  Profile dir not found: {s}\nRun: csw new {s}\n", .{ p_dir, name });
-        return error.ProfileNotFound;
-    }
 
     const cj = try paths.claudeJsonIn(gpa, base);
     defer gpa.free(cj);
     const cd = try paths.claudeDirIn(gpa, base);
     defer gpa.free(cd);
 
-    try switchLinkIn(gpa, cj, p_json, false);
-    try switchLinkIn(gpa, cd, p_dir, true);
+    if (!desktop.isSymlink(gpa, cj) and desktop.pathExists(gpa, cj)) {
+        display.print("❌  {s} exists and is not a symlink. Run 'csw save <name>' first.\n", .{cj});
+        return error.NotASymlink;
+    }
+
+    try switchLinkIn(gpa, cd, p_dir, false);
+    try layout.replaceWithLink(gpa, layout.OUTER_LINK_TARGET, cj);
 }
 
+/// Adopts a `~/.claude.json` and `~/.claude/` that csw does not manage yet as
+/// the profile `name`, and links them back.
 pub fn migrateToProfileIn(gpa: std.mem.Allocator, io: std.Io, base: []const u8, name: []const u8) !void {
     const cj = try paths.claudeJsonIn(gpa, base);
     defer gpa.free(cj);
@@ -489,31 +543,31 @@ pub fn migrateToProfileIn(gpa: std.mem.Allocator, io: std.Io, base: []const u8, 
     const p_dir = try paths.profileDirIn(gpa, base, name);
     defer gpa.free(p_dir);
 
-    if (!desktop.isSymlink(gpa, cj) and desktop.pathExists(gpa, cj)) {
-        const msg = try std.fmt.allocPrint(gpa, "Migrating ~/.claude.json → .claude.{s}.json", .{name});
-        defer gpa.free(msg);
-        display.info(msg);
-        try desktop.renameC(gpa, cj, p_json);
-        const pj_z = try gpa.dupeZ(u8, p_json);
-        defer gpa.free(pj_z);
-        const cj_z = try gpa.dupeZ(u8, cj);
-        defer gpa.free(cj_z);
-        if (std.c.symlink(pj_z, cj_z) != 0) return error.SymlinkFailed;
-    }
+    const dir_is_real = !desktop.isSymlink(gpa, cd) and desktop.pathExists(gpa, cd);
+    const json_is_real = !desktop.isSymlink(gpa, cj) and desktop.pathExists(gpa, cj);
 
-    if (!desktop.isSymlink(gpa, cd) and desktop.pathExists(gpa, cd)) {
+    if (dir_is_real) {
         const msg = try std.fmt.allocPrint(gpa, "Migrating ~/.claude/ → .claude.{s}/", .{name});
         defer gpa.free(msg);
         display.info(msg);
         try desktop.renameC(gpa, cd, p_dir);
-        const pd_z = try gpa.dupeZ(u8, p_dir);
+        const pd_z = try gpa.dupeSentinel(u8, p_dir, 0);
         defer gpa.free(pd_z);
-        const cd_z = try gpa.dupeZ(u8, cd);
+        const cd_z = try gpa.dupeSentinel(u8, cd, 0);
         defer gpa.free(cd_z);
         if (std.c.symlink(pd_z, cd_z) != 0) return error.SymlinkFailed;
     }
 
-    try desktop.migrateIn(gpa, base);
+    if (json_is_real) {
+        const msg = try std.fmt.allocPrint(gpa, "Migrating ~/.claude.json → .claude.{s}/.claude.json", .{name});
+        defer gpa.free(msg);
+        display.info(msg);
+        if (!desktop.pathExists(gpa, p_dir)) try desktop.mkdirAllC(gpa, p_dir);
+        try desktop.renameC(gpa, cj, p_json);
+        try layout.replaceWithLink(gpa, p_json, cj);
+        _ = layout.repairOuterLinkIn(gpa, base) catch false;
+    }
+
     _ = io;
 }
 
@@ -523,7 +577,7 @@ fn ensureCurrentSavedIn(gpa: std.mem.Allocator, io: std.Io, base: []const u8) !v
     const cd = try paths.claudeDirIn(gpa, base);
     defer gpa.free(cd);
 
-    if (desktop.isSymlink(gpa, cj)) return;
+    if (desktop.isSymlink(gpa, cj) or desktop.isSymlink(gpa, cd)) return;
     if (!desktop.pathExists(gpa, cj) and !desktop.pathExists(gpa, cd)) return;
 
     display.print("⚠️  Your current ~/.claude.json and ~/.claude/ are not managed by csw.\n", .{});
@@ -538,14 +592,47 @@ fn ensureCurrentSavedIn(gpa: std.mem.Allocator, io: std.Io, base: []const u8) !v
         n += 1;
     }
     const line = std.mem.trim(u8, name_buf[0..n], " \t\r");
-    if (line.len > 0) try cmdSave(gpa, io, line);
+    if (line.len > 0) try cmdSave(gpa, io, line, .{});
 }
 
-fn fuzzyPick(gpa: std.mem.Allocator, io: std.Io, items: []const []const u8, prompt: []const u8) !?[]const u8 {
-    const cmd = try fuzzyCmd(gpa, io);
-    defer gpa.free(cmd);
+/// Picker lines: aligned name + tab + email (if any). Caller frees.
+pub fn pickerLinesIn(gpa: std.mem.Allocator, base: []const u8, profiles: []const []const u8) ![]const []const u8 {
+    var width: usize = 0;
+    for (profiles) |p| width = @max(width, p.len);
 
-    // stdin=pipe (we write items), stdout=pipe (we read selection), stderr=inherit (sk renders UI to terminal)
+    var lines: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (lines.items) |l| gpa.free(l);
+        lines.deinit(gpa);
+    }
+
+    for (profiles) |p| {
+        const email = try profileJsonEmailIn(gpa, base, p);
+        defer if (email) |e| gpa.free(e);
+        const line = if (email) |e|
+            try std.fmt.allocPrint(gpa, "{[name]s: <[w]}\t{[email]s}", .{ .name = p, .w = width, .email = e })
+        else
+            try gpa.dupe(u8, p);
+        try lines.append(gpa, line);
+    }
+    return lines.toOwnedSlice(gpa);
+}
+
+/// Extracts the profile name from a line chosen in the picker.
+pub fn pickerName(line: []const u8) []const u8 {
+    const end = std.mem.indexOfScalar(u8, line, '\t') orelse line.len;
+    return std.mem.trim(u8, line[0..end], " \t\n\r");
+}
+
+fn fuzzyPick(gpa: std.mem.Allocator, io: std.Io, base: []const u8, profiles: []const []const u8, prompt: []const u8) !?[]const u8 {
+    const cmd = picker.systemCommand() orelse return builtinPick(gpa, base, profiles, prompt);
+
+    const items = try pickerLinesIn(gpa, base, profiles);
+    defer {
+        for (items) |l| gpa.free(l);
+        gpa.free(items);
+    }
+
     var child = try std.process.spawn(io, .{
         .argv = &.{ cmd, "--prompt", prompt },
         .stdin = .pipe,
@@ -576,24 +663,26 @@ fn fuzzyPick(gpa: std.mem.Allocator, io: std.Io, items: []const []const u8, prom
 
     _ = try child.wait(io);
 
-    const chosen = std.mem.trim(u8, buf[0..total], " \t\n\r");
+    const chosen = pickerName(buf[0..total]);
     if (chosen.len == 0) return null;
     return try gpa.dupe(u8, chosen);
 }
 
-fn fuzzyCmd(gpa: std.mem.Allocator, io: std.Io) ![]const u8 {
-    for (&[_][]const u8{ "sk", "fzf" }) |cmd| {
-        const result = std.process.run(gpa, io, .{
-            .argv = &.{ "which", cmd },
-            .stdout_limit = .limited(1024),
-            .stderr_limit = .limited(1024),
-        }) catch continue;
-        defer gpa.free(result.stdout);
-        defer gpa.free(result.stderr);
-        if (result.term == .exited and result.term.exited == 0) return gpa.dupe(u8, cmd);
+fn builtinPick(gpa: std.mem.Allocator, base: []const u8, profiles: []const []const u8, prompt: []const u8) !?[]const u8 {
+    const items = try pickerLinesIn(gpa, base, profiles);
+    defer {
+        for (items) |l| gpa.free(l);
+        gpa.free(items);
     }
-    display.err("sk or fzf not found. Install with: brew install sk");
-    return error.FuzzyNotFound;
+
+    const term = picker.Terminal.open() orelse {
+        display.err("No terminal available for the profile picker");
+        return error.NoTerminal;
+    };
+    defer term.close();
+
+    const index = (try picker.interact(gpa, term, profiles, items, prompt)) orelse return null;
+    return try gpa.dupe(u8, profiles[index]);
 }
 
 fn deleteTreeC(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
@@ -606,9 +695,7 @@ fn deleteTreeC(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     gpa.free(result.stderr);
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-test "listIn dir vazio" {
+test "listIn empty dir" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -621,7 +708,7 @@ test "listIn dir vazio" {
     try std.testing.expectEqual(@as(usize, 0), result.len);
 }
 
-test "listIn encontra perfis ordenados" {
+test "listIn finds profiles in sorted order" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -630,14 +717,7 @@ test "listIn encontra perfis ordenados" {
     const base = try alloc.dupe(u8, base_buf[0..base_len]);
     defer alloc.free(base);
 
-    for (&[_][]const u8{ "work", "personal" }) |name| {
-        const p = try paths.profileJsonIn(alloc, base, name);
-        defer alloc.free(p);
-        const p_z = try alloc.dupeZ(u8, p);
-        defer alloc.free(p_z);
-        const fd = std.c.open(p_z, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
-        if (fd >= 0) _ = std.c.close(fd);
-    }
+    for (&[_][]const u8{ "work", "personal" }) |name| try testutil.addProfile(alloc, base, name, "{}");
 
     const result = try listIn(alloc, base);
     defer {
@@ -649,7 +729,7 @@ test "listIn encontra perfis ordenados" {
     try std.testing.expectEqualStrings("work", result[1]);
 }
 
-test "currentIn retorna null sem symlink" {
+test "currentIn returns null without symlink" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -660,7 +740,7 @@ test "currentIn retorna null sem symlink" {
     try std.testing.expectEqual(@as(?[]const u8, null), try currentIn(alloc, base));
 }
 
-test "currentIn retorna perfil ativo" {
+test "currentIn returns the active profile" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -669,25 +749,23 @@ test "currentIn retorna perfil ativo" {
     const base = try alloc.dupe(u8, base_buf[0..base_len]);
     defer alloc.free(base);
 
-    const p_json = try paths.profileJsonIn(alloc, base, "work");
-    defer alloc.free(p_json);
-    const p_z = try alloc.dupeZ(u8, p_json);
+    try testutil.addProfile(alloc, base, "work", "{}");
+    const p_dir = try paths.profileDirIn(alloc, base, "work");
+    defer alloc.free(p_dir);
+    const p_z = try alloc.dupeSentinel(u8, p_dir, 0);
     defer alloc.free(p_z);
-    const fd = std.c.open(p_z, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
-    if (fd >= 0) _ = std.c.close(fd);
-
-    const cj = try paths.claudeJsonIn(alloc, base);
-    defer alloc.free(cj);
-    const cj_z = try alloc.dupeZ(u8, cj);
-    defer alloc.free(cj_z);
-    if (std.c.symlink(p_z, cj_z) != 0) return error.SymlinkFailed;
+    const cd = try paths.claudeDirIn(alloc, base);
+    defer alloc.free(cd);
+    const cd_z = try alloc.dupeSentinel(u8, cd, 0);
+    defer alloc.free(cd_z);
+    if (std.c.symlink(p_z, cd_z) != 0) return error.SymlinkFailed;
 
     const result = try currentIn(alloc, base);
     defer if (result) |r| alloc.free(r);
     try std.testing.expectEqualStrings("work", result.?);
 }
 
-test "emailIn parseia email do JSON" {
+test "emailIn parses email from JSON" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -696,18 +774,443 @@ test "emailIn parseia email do JSON" {
     const base = try alloc.dupe(u8, base_buf[0..base_len]);
     defer alloc.free(base);
 
-    const path = try paths.profileJsonIn(alloc, base, "work");
-    defer alloc.free(path);
-    const path_z = try alloc.dupeZ(u8, path);
-    defer alloc.free(path_z);
-    const fd = std.c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o644));
-    if (fd >= 0) {
-        const content = "{\"oauthAccount\":{\"emailAddress\":\"me@work.com\"}}";
-        _ = std.c.write(fd, content.ptr, content.len);
-        _ = std.c.close(fd);
-    }
+    try testutil.addProfile(alloc, base, "work", "{\"oauthAccount\":{\"emailAddress\":\"me@work.com\"}}");
 
     const result = try profileJsonEmailIn(alloc, base, "work");
     defer if (result) |r| alloc.free(r);
     try std.testing.expectEqualStrings("me@work.com", result.?);
+}
+
+test "pickerLinesIn aligns name and email" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.Options.debug_io, &base_buf);
+    const base = try alloc.dupe(u8, base_buf[0..base_len]);
+    defer alloc.free(base);
+
+    try testutil.addProfile(alloc, base, "work", "{\"oauthAccount\":{\"emailAddress\":\"me@work.com\"}}");
+
+    const lines = try pickerLinesIn(alloc, base, &.{ "personal", "work" });
+    defer {
+        for (lines) |l| alloc.free(l);
+        alloc.free(lines);
+    }
+    try std.testing.expectEqualStrings("personal", lines[0]);
+    try std.testing.expectEqualStrings("work    \tme@work.com", lines[1]);
+}
+
+test "pickerName extracts name from line" {
+    try std.testing.expectEqualStrings("work", pickerName("work    \tme@work.com\n"));
+    try std.testing.expectEqualStrings("personal", pickerName("personal\n"));
+    try std.testing.expectEqualStrings("", pickerName("\n"));
+}
+
+const TestDir = struct {
+    tmp: std.testing.TmpDir,
+    base: []const u8,
+
+    fn init(alloc: std.mem.Allocator) !TestDir {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var base_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const base_len = try tmp.dir.realPath(std.Options.debug_io, &base_buf);
+        return .{ .tmp = tmp, .base = try alloc.dupe(u8, base_buf[0..base_len]) };
+    }
+
+    fn deinit(self: *TestDir, alloc: std.mem.Allocator) void {
+        alloc.free(self.base);
+        self.tmp.cleanup();
+    }
+
+    fn join(self: TestDir, alloc: std.mem.Allocator, name: []const u8) ![]const u8 {
+        return std.fs.path.join(alloc, &.{ self.base, name });
+    }
+
+    fn write(self: TestDir, alloc: std.mem.Allocator, name: []const u8, content: []const u8) !void {
+        const path = try self.join(alloc, name);
+        defer alloc.free(path);
+        const path_z = try alloc.dupeSentinel(u8, path, 0);
+        defer alloc.free(path_z);
+        const fd = std.c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        _ = std.c.write(fd, content.ptr, content.len);
+        _ = std.c.close(fd);
+    }
+
+    fn mkdir(self: TestDir, alloc: std.mem.Allocator, name: []const u8) !void {
+        const path = try self.join(alloc, name);
+        defer alloc.free(path);
+        try desktop.mkdirAllC(alloc, path);
+    }
+
+    fn exists(self: TestDir, alloc: std.mem.Allocator, name: []const u8) !bool {
+        const path = try self.join(alloc, name);
+        defer alloc.free(path);
+        return desktop.pathExists(alloc, path);
+    }
+
+    fn linkTarget(self: TestDir, alloc: std.mem.Allocator, name: []const u8, buf: []u8) !?[]const u8 {
+        const path = try self.join(alloc, name);
+        defer alloc.free(path);
+        const n = desktop.readLinkC(alloc, path, buf) catch return null;
+        return buf[0..n];
+    }
+};
+
+fn testIo() std.Io.Threaded {
+    return std.Io.Threaded.init(std.heap.page_allocator, .{});
+}
+
+fn linkAndCurrent(alloc: std.mem.Allocator, td: TestDir, target: []const u8) !?[]const u8 {
+    const link = try paths.claudeDirIn(alloc, td.base);
+    defer alloc.free(link);
+    const link_z = try alloc.dupeSentinel(u8, link, 0);
+    defer alloc.free(link_z);
+    const target_z = try alloc.dupeSentinel(u8, target, 0);
+    defer alloc.free(target_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(target_z, link_z));
+    return currentIn(alloc, td.base);
+}
+
+test "listIn ignores files that are not profiles" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    const noise = [_][]const u8{ ".claude.json", ".claude..json", "other.json", ".claude.x.txt", ".claude.old.json" };
+    for (noise) |n| try td.write(alloc, n, "{}");
+    try td.mkdir(alloc, ".claude.no-config");
+    try testutil.addProfile(alloc, td.base, "ok", "{}");
+
+    const result = try listIn(alloc, td.base);
+    defer {
+        for (result) |p| alloc.free(p);
+        alloc.free(result);
+    }
+    try std.testing.expectEqual(@as(usize, 1), result.len);
+    try std.testing.expectEqualStrings("ok", result[0]);
+}
+
+test "listIn returns empty for a missing base" {
+    const alloc = std.testing.allocator;
+    const result = try listIn(alloc, "/nonexistent/csw-test-base");
+    defer alloc.free(result);
+    try std.testing.expectEqual(@as(usize, 0), result.len);
+}
+
+test "currentIn ignores a symlink that does not point to a profile" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    try td.write(alloc, "random.txt", "x");
+    const target = try td.join(alloc, "random.txt");
+    defer alloc.free(target);
+    try std.testing.expectEqual(@as(?[]const u8, null), try linkAndCurrent(alloc, td, target));
+}
+
+test "currentIn ignores a symlink with an empty profile name" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    try td.mkdir(alloc, ".claude.");
+    const target = try td.join(alloc, ".claude.");
+    defer alloc.free(target);
+    try std.testing.expectEqual(@as(?[]const u8, null), try linkAndCurrent(alloc, td, target));
+}
+
+test "profileJsonEmailIn returns null for a missing, empty or invalid file" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+
+    try std.testing.expectEqual(@as(?[]const u8, null), try profileJsonEmailIn(alloc, td.base, "none"));
+
+    try testutil.addProfile(alloc, td.base, "empty", "");
+    try std.testing.expectEqual(@as(?[]const u8, null), try profileJsonEmailIn(alloc, td.base, "empty"));
+
+    try testutil.addProfile(alloc, td.base, "bad", "not json");
+    try std.testing.expectEqual(@as(?[]const u8, null), try profileJsonEmailIn(alloc, td.base, "bad"));
+
+    try testutil.addProfile(alloc, td.base, "noemail", "{\"oauthAccount\":{}}");
+    try std.testing.expectEqual(@as(?[]const u8, null), try profileJsonEmailIn(alloc, td.base, "noemail"));
+}
+
+test "switchLinkIn refuses to replace a real file" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    try td.write(alloc, "real", "x");
+    try td.write(alloc, "target", "y");
+    const link = try td.join(alloc, "real");
+    defer alloc.free(link);
+    const target = try td.join(alloc, "target");
+    defer alloc.free(target);
+    try std.testing.expectError(error.NotASymlink, switchLinkIn(alloc, link, target, false));
+}
+
+test "switchLinkIn skips a missing target without ensure_dir" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    const link = try td.join(alloc, "link");
+    defer alloc.free(link);
+    const target = try td.join(alloc, "missing");
+    defer alloc.free(target);
+    try switchLinkIn(alloc, link, target, false);
+    try std.testing.expect(!try td.exists(alloc, "link"));
+}
+
+test "switchLinkIn creates the target with ensure_dir and swaps an existing symlink" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    const link = try td.join(alloc, "link");
+    defer alloc.free(link);
+    const first = try td.join(alloc, "first");
+    defer alloc.free(first);
+    const second = try td.join(alloc, "second");
+    defer alloc.free(second);
+
+    try switchLinkIn(alloc, link, first, true);
+    try std.testing.expect(try td.exists(alloc, "first"));
+    try switchLinkIn(alloc, link, second, true);
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(second, (try td.linkTarget(alloc, "link", &buf)).?);
+}
+
+test "switchLinksIn fails without the profile json or dir" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    try std.testing.expectError(error.ProfileNotFound, switchLinksIn(alloc, td.base, "work"));
+    try td.write(alloc, ".claude.work.json", "{}");
+    try std.testing.expectError(error.ProfileNotFound, switchLinksIn(alloc, td.base, "work"));
+}
+
+test "switchLinksIn points json and dir at the profile" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    try testutil.addProfile(alloc, td.base, "work", "mine");
+    try switchLinksIn(alloc, td.base, "work");
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const json_target = (try td.linkTarget(alloc, ".claude.json", &buf)).?;
+    try std.testing.expectEqualStrings(layout.OUTER_LINK_TARGET, json_target);
+    const dir_target = (try td.linkTarget(alloc, ".claude", &buf)).?;
+    try std.testing.expect(std.mem.endsWith(u8, dir_target, ".claude.work"));
+
+    const through = try td.tmp.dir.readFileAlloc(std.Options.debug_io, ".claude.json", alloc, .limited(64));
+    defer alloc.free(through);
+    try std.testing.expectEqualStrings("mine", through);
+}
+
+test "migrateToProfileIn moves real files and leaves symlinks" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    var tio = testIo();
+    defer tio.deinit();
+
+    try td.write(alloc, ".claude.json", "{\"oauthAccount\":{\"emailAddress\":\"me@work.com\"}}");
+    try td.mkdir(alloc, ".claude");
+    try td.write(alloc, ".claude/.credentials.json", "{\"claudeAiOauth\":{}}");
+
+    try migrateToProfileIn(alloc, tio.io(), td.base, "work");
+
+    try std.testing.expect(try td.exists(alloc, ".claude.work/.claude.json"));
+    try std.testing.expect(try td.exists(alloc, ".claude.work/.credentials.json"));
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const json_target = (try td.linkTarget(alloc, ".claude.json", &buf)).?;
+    try std.testing.expectEqualStrings(layout.OUTER_LINK_TARGET, json_target);
+    try std.testing.expect((try td.linkTarget(alloc, ".claude", &buf)) != null);
+
+    const email = try profileJsonEmailIn(alloc, td.base, "work");
+    defer if (email) |e| alloc.free(e);
+    try std.testing.expectEqualStrings("me@work.com", email.?);
+}
+
+test "migrateToProfileIn is idempotent when symlinks already exist" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    var tio = testIo();
+    defer tio.deinit();
+
+    try td.write(alloc, ".claude.json", "{}");
+    try td.mkdir(alloc, ".claude");
+    try migrateToProfileIn(alloc, tio.io(), td.base, "work");
+    try migrateToProfileIn(alloc, tio.io(), td.base, "work");
+
+    const result = try listIn(alloc, td.base);
+    defer {
+        for (result) |p| alloc.free(p);
+        alloc.free(result);
+    }
+    try std.testing.expectEqual(@as(usize, 1), result.len);
+}
+
+test "migrateToProfileIn creates no profile when there is nothing to migrate" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    var tio = testIo();
+    defer tio.deinit();
+    try migrateToProfileIn(alloc, tio.io(), td.base, "work");
+    try std.testing.expect(!try td.exists(alloc, ".claude.work"));
+}
+
+test "pickerLinesIn uses only the name when there is no email" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    const lines = try pickerLinesIn(alloc, td.base, &.{"solo"});
+    defer {
+        for (lines) |l| alloc.free(l);
+        alloc.free(lines);
+    }
+    try std.testing.expectEqualStrings("solo", lines[0]);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+const FlowHome = struct {
+    previous: ?[]const u8,
+
+    fn enter(alloc: std.mem.Allocator, base: []const u8) !FlowHome {
+        const previous = if (std.c.getenv("HOME")) |v| try alloc.dupe(u8, std.mem.sliceTo(v, 0)) else null;
+        const base_z = try alloc.dupeSentinel(u8, base, 0);
+        defer alloc.free(base_z);
+        try std.testing.expectEqual(@as(c_int, 0), setenv("HOME", base_z, 1));
+        return .{ .previous = previous };
+    }
+
+    fn leave(self: FlowHome, alloc: std.mem.Allocator) void {
+        if (self.previous) |p| {
+            const p_z = alloc.dupeSentinel(u8, p, 0) catch return;
+            defer alloc.free(p_z);
+            _ = setenv("HOME", p_z, 1);
+            alloc.free(p);
+        }
+    }
+};
+
+test "full command flow in a temporary HOME (without Desktop only)" {
+    if (platform.supports_desktop) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    var tio = testIo();
+    defer tio.deinit();
+    const io = tio.io();
+
+    const home_guard = try FlowHome.enter(alloc, td.base);
+    defer home_guard.leave(alloc);
+
+    try std.testing.expectError(error.NoProfiles, cmdPick(alloc, io, .{}));
+    try std.testing.expectError(error.NoProfiles, cmdDelete(alloc, io, null, .{}));
+    try cmdList(alloc, io, .{});
+
+    try td.write(alloc, ".claude.json", "{\"oauthAccount\":{\"emailAddress\":\"me@work.com\"}}");
+    try td.mkdir(alloc, ".claude");
+    try td.write(alloc, ".claude/.credentials.json", "{\"claudeAiOauth\":{\"subscriptionType\":\"max\"}}");
+
+    try cmdSave(alloc, io, "work", .{});
+    {
+        const active = try current(alloc);
+        defer if (active) |a| alloc.free(a);
+        try std.testing.expectEqualStrings("work", active.?);
+    }
+
+    try std.testing.expectError(error.ProfileAlreadyExists, cmdNew(alloc, io, "work", .{}));
+    try cmdNew(alloc, io, "personal", .{});
+    {
+        const active = try current(alloc);
+        defer if (active) |a| alloc.free(a);
+        try std.testing.expectEqualStrings("personal", active.?);
+    }
+    try std.testing.expectError(error.KeychainNotFound, keychain.get(alloc, io, KEYCHAIN_CODE));
+
+    try cmdUse(alloc, io, "work", .{});
+    {
+        const active = try current(alloc);
+        defer if (active) |a| alloc.free(a);
+        try std.testing.expectEqualStrings("work", active.?);
+    }
+    const stored = try keychain.get(alloc, io, KEYCHAIN_CODE);
+    defer alloc.free(stored);
+    try std.testing.expect(std.mem.indexOf(u8, stored, "max") != null);
+
+    try std.testing.expectError(error.ProfileNotFound, cmdUse(alloc, io, "ghost", .{}));
+    try std.testing.expectError(error.ProfileNotFound, cmdDelete(alloc, io, "ghost", .{}));
+
+    const names = try list(alloc);
+    defer {
+        for (names) |p| alloc.free(p);
+        alloc.free(names);
+    }
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+    const email = try profileJsonEmail(alloc, "work");
+    defer if (email) |e| alloc.free(e);
+    try std.testing.expectEqualStrings("me@work.com", email.?);
+
+    try cmdList(alloc, io, .{});
+
+    try cmdDelete(alloc, io, "personal", .{});
+    try std.testing.expect(!try td.exists(alloc, ".claude.personal"));
+
+    try cmdDelete(alloc, io, "work", .{});
+    try std.testing.expect(!try td.exists(alloc, ".claude.work"));
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), try td.linkTarget(alloc, ".claude.json", &buf));
+}
+
+test "logout-all removes active symlinks (without Desktop only)" {
+    if (platform.supports_desktop) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    var tio = testIo();
+    defer tio.deinit();
+    const io = tio.io();
+
+    const home_guard = try FlowHome.enter(alloc, td.base);
+    defer home_guard.leave(alloc);
+
+    try td.write(alloc, ".claude.json", "{}");
+    try td.mkdir(alloc, ".claude");
+    try cmdSave(alloc, io, "work", .{});
+    try cmdLogoutAll(alloc, io, .{});
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), try td.linkTarget(alloc, ".claude.json", &buf));
+    try std.testing.expect(try td.exists(alloc, ".claude.work/.claude.json"));
+}
+
+test "pickNameIn fails when there are no profiles" {
+    const alloc = std.testing.allocator;
+    var td = try TestDir.init(alloc);
+    defer td.deinit(alloc);
+    var tio = testIo();
+    defer tio.deinit();
+    try std.testing.expectError(error.NoProfiles, pickNameIn(alloc, tio.io(), td.base, "Pick > "));
+}
+
+test "listMarker follows the selected products" {
+    try std.testing.expectEqualStrings("  ◀", listMarker(true, true, .{}));
+    try std.testing.expectEqualStrings("", listMarker(false, true, .{}));
+    try std.testing.expectEqualStrings("  ◀", listMarker(true, true, .{ .code = false, .desktop = true }));
+    try std.testing.expectEqualStrings("", listMarker(true, false, .{ .code = false, .desktop = true }));
+    try std.testing.expectEqualStrings("  ◀ code, desktop", listMarker(true, true, Options.both));
+    try std.testing.expectEqualStrings("  ◀ code", listMarker(true, false, Options.both));
+    try std.testing.expectEqualStrings("  ◀ desktop", listMarker(false, true, Options.both));
+    try std.testing.expectEqualStrings("", listMarker(false, false, Options.both));
+}
+
+test "flagSuffix names the flag that reproduces the selection" {
+    try std.testing.expectEqualStrings("", flagSuffix(.{}));
+    try std.testing.expectEqualStrings(" --desktop", flagSuffix(.{ .code = false, .desktop = true }));
+    try std.testing.expectEqualStrings(" --all", flagSuffix(Options.both));
 }

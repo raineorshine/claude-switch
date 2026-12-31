@@ -1,221 +1,119 @@
 # claude-switch
 
-Swap between Claude accounts (Code + Desktop) on macOS with a single command.
+[![Release](https://img.shields.io/github/v/release/mtxr/claude-switch)](https://github.com/mtxr/claude-switch/releases)
+[![CI](https://github.com/mtxr/claude-switch/actions/workflows/ci.yml/badge.svg)](https://github.com/mtxr/claude-switch/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Claude Code credentials saved by csw live in macOS Keychain. Profile switching also moves and links Claude's existing configuration and Desktop data directories on disk. Optional sharing keeps local skills and user-installed plugins available in another profile while account data stays separate.
+**Use multiple Claude accounts, work and personal, without ever logging out.** Works for Claude Code and Claude Desktop. `csw` keeps one profile per account, lets several terminals use different accounts at the same time, and picks the account from the directory you are in.
+
+![csw switching accounts: use, per-directory bindings and run](docs/demos/demo.gif)
+
+### Two accounts at the same time
+
+Each terminal can use a different account, with no logout in between.
+
+![Two terminals running two accounts at once](docs/demos/concurrent.gif)
+
+### Pick the account by directory
+
+Enter a project and its account loads. Leave it and you are back where you were.
+
+![Profiles loaded from the directory](docs/demos/directory.gif)
+
+More: [picker, completions, rename and profile management](docs/demos.md).
+
+## Why csw
+
+Several tools solve the "one machine, several Claude Code accounts" problem. These are the places where csw is ahead of the closest ones (see the [comparison](#comparison)):
+
+- **Claude Desktop and Claude Code switch together.** None of the others document Desktop support. `csw use work --all` moves both.
+- **Nothing to install first.** One static binary of about 400 KB. No Node.js, no `gum`, no wrapper script on your `PATH`, no local proxy.
+- **Claude Code stays in charge of its own login.** csw does not shim or wrap `claude`. Each profile's token lives in the same Keychain entry Claude Code uses for that config directory.
+- **Projects pick their account.** A `.csw` file plus the shell hook switches profiles on `cd`, with completions for zsh, bash and fish, a man page and a picker that needs no `fzf`.
+- **You can verify what you install.** Every release ships `SHA256SUMS` and build provenance attestations, and both the installer and `csw update` check the checksum before replacing anything.
+- **`csw doctor` explains what is wrong** instead of leaving you to read config directories by hand.
 
 ## Install
 
-### Option 1 — download binary (recommended)
+```bash
+brew install mtxr/tap/csw
+```
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mtxr/claude-switch/main/install.sh | bash
 ```
 
-This downloads the latest release binary for your architecture (arm64 or x86_64) to `~/.local/bin/csw`.
+Nix, deb, rpm, mise, manual downloads, the edge channel and checksum verification are in [docs/install.md](docs/install.md). macOS and Linux are supported; on Windows use WSL.
 
-### Option 2 — build from source
-
-Requires [Zig 0.16.0](https://ziglang.org/download/) (or install via [mise](https://mise.jdx.dev): `mise use zig@0.16.0`).
+## Quick start
 
 ```bash
-git clone https://github.com/mtxr/claude-switch
-cd claude-switch
-zig build -Doptimize=ReleaseSmall
-# binary at: zig-out/bin/csw
-cp zig-out/bin/csw ~/.local/bin/csw
-```
-
-### Option 3 — manual download
-
-Grab the binary for your architecture from [Releases](https://github.com/mtxr/claude-switch/releases), put it somewhere in your `$PATH`, and `chmod +x` it.
-
----
-
-Make sure `~/.local/bin` is in your `$PATH` (add to `~/.zshrc` if needed):
-
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-You also need [sk](https://github.com/lotabout/skim) or [fzf](https://github.com/junegunn/fzf) for the interactive picker:
-
-```bash
-brew install sk
-```
-
-## Migrating from the Python version
-
-If you were using the previous Python-based `csw`, your profiles and keychain entries are **fully compatible** — no data migration needed. The Rust binary reads the exact same Keychain entries and file paths.
-
-The only thing that changes is how `csw` is installed:
-
-**1. Remove the old wrapper**
-
-```bash
-rm ~/.local/bin/csw ~/.local/bin/claude-switch
-```
-
-**2. Install the new binary**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/mtxr/claude-switch/main/install.sh | bash
-```
-
-**3. Verify everything still works**
-
-```bash
-csw whoami
-csw list
-```
-
-Your profiles should appear exactly as before. Nothing to re-save.
-
-> **Note:** `csw update` now self-updates by downloading the latest binary from GitHub Releases instead of running `git pull`. If you cloned the repo just for the Python version, you can delete it.
-
-## Getting started
-
-You need to save each account as a profile before you can switch between them. Do this once per account:
-
-**1. Save your current account (e.g. work)**
-
-```bash
-csw save work
-```
-
-This saves the session tokens into macOS Keychain and migrates `~/.claude.json` and `~/.claude/` to profile-specific paths (`~/.claude.work.json`, `~/.claude.work/`), leaving symlinks in place. From now on, switching just swaps the symlinks.
-
-**2. Create a slot for the second account and log in**
-
-```bash
-csw new personal   # creates ~/.claude.personal.json + ~/.claude.personal/, activates symlinks
-claude auth login  # logs in as the personal account into the active slot
-```
-
-**3. Save the second account**
-
-```bash
+csw save work           # store the account you are logged into now
+csw new personal        # create a second profile, logged out
+csw login personal      # run /login inside claude once
 csw save personal
+
+csw use work            # switch every terminal
+csw use personal --all  # switch Claude Code and Claude Desktop together
+csw run work            # run claude as "work" in this terminal only
+cd ~/work/project && csw bind work   # this directory always uses "work"
+csw var set work ANTHROPIC_BASE_URL=https://gateway.example.com  # env for every "work" session
 ```
 
-You're set. Switch between accounts instantly:
+Add `eval "$(csw hook zsh)"` to `~/.zshrc` (bash and fish are supported too) for per-directory switching and completions.
 
-```bash
-csw use work
-csw use personal
-# or interactively:
-csw pick
-```
+## Features
 
-### Skills and plugins in a new profile
-
-`csw new` creates an empty `~/.claude.<profile>/` directory. Claude Code user
-skills in `~/.claude/skills/` and installed plugins therefore do not appear in
-the new profile automatically. The account's conversations and credentials stay
-separate too.
-
-To keep **local user skills and installed plugins** from `work` available in `personal`, opt in after
-creating both profiles:
-
-```bash
-csw share work personal
-```
-
-The command links local skills that are missing in `personal`. It preserves
-same-named skills already there and never links Claude's account-specific
-`skills/synced` directory. Edits to linked skills appear in both profiles;
-new skills added to `work` are linked automatically the next time you run
-`csw use personal`. Skills created only in `personal` stay there.
-
-The same sharing relationship copies **user-installed plugins** through Claude's
-plugin commands. It adds missing marketplaces and plugins, matches enabled
-states, and updates a target plugin when its version differs from the source.
-It runs when sharing is enabled and before each switch to `personal`, so newly
-installed plugins in `work` arrive on the next switch. Claude keeps each
-profile's plugin cache, plugin data, and account-synced plugins separate.
-Target-only plugins are preserved. A failed plugin install stops the switch
-before Claude Desktop is closed; retry when the marketplace is available.
-Plugins whose marketplace requires running an install command may still ask
-for explicit confirmation, which csw does not bypass.
-
-Run `csw unshare personal` to stop future syncing and remove skill links;
-already installed plugins remain. The source profile cannot be deleted while
-another profile shares from it. `share-skills` and `unshare-skills` remain
-aliases for existing setups.
-
-Start a new Claude Code session to load newly installed plugins. Skills uploaded
-in Claude's **Customize → Skills** are [tied to the signed-in Claude account](https://support.claude.com/en/articles/12512180-use-skills-in-claude);
-these local links do not copy those uploads to another account.
-
-## Usage
-
-```
-csw save <name>    Save current sessions (Code + Desktop) as a named profile
-csw use <name>     Switch to a saved profile
-csw new <name>     Create a new empty profile slot (then: claude auth login)
-csw share <source> <target>  Share local skills and user plugins on each switch
-csw unshare <target>        Stop sharing and remove shared skill links
-csw delete <name>  Delete a profile and its data
-csw list           List all saved profiles
-csw whoami         Show active session info (Code + Desktop + saved profiles)
-csw pick           Interactive fuzzy picker (sk / fzf)
-csw update         Update csw to the latest release
-csw logout-all     Log out of all accounts and remove active symlinks
-```
-
-## How it works
-
-### Security model
-
-csw saves Claude Code session credentials in **macOS Keychain** and moves Claude's local configuration and Desktop data into profile-specific paths. When sharing is enabled, the target profile also contains a `.csw-skills-source` file naming the source profile; that relationship governs both local skills and user plugins.
-
-| Data | Where it lives |
+| | |
 |---|---|
-| Claude Code tokens | Keychain: `csw-code-<profile>` |
-| Active Code session | Keychain: `Claude Code-credentials` (managed by Claude) |
-| Active Desktop session | Electron SQLite cookie, AES-128-CBC encrypted (managed by Claude Desktop) |
-| Desktop encryption key | Keychain: `Claude Safe Storage` (managed by Claude Desktop) |
-| Profile configs | `~/.claude.<profile>.json` + `~/.claude.<profile>/` |
-| Active profile | `~/.claude.json` → symlink, `~/.claude/` → symlink |
+| **Profiles** | `save`, `use`, `new`, `rename`, `delete`, `list`, `pick`. See [usage](docs/usage.md). |
+| **Claude Desktop** | `--desktop` and `--all` move Desktop together with Claude Code, and `csw desktop <name>` opens a second Desktop on its own account (macOS). See [usage](docs/usage.md#claude-code-and-claude-desktop) and [profiles](docs/profiles.md#claude-desktop-for-several-accounts-at-once). |
+| **Several terminals** | `run`, `login` and `env` use a profile in one terminal only. See [profiles](docs/profiles.md). |
+| **Per directory** | `.csw` plus the shell hook. See [profiles](docs/profiles.md#per-directory-profiles). |
+| **Shared skills and plugins** | `csw share work personal` keeps the local skills and user plugins of `work` available in `personal`, refreshed whenever `personal` starts. See [profiles](docs/profiles.md#sharing-skills-and-plugins-between-profiles). |
+| **Profile variables** | `csw var set work KEY=VALUE` gives every session of a profile its own environment variables, exported and removed by the hook like direnv. See [profiles](docs/profiles.md#profile-environment-variables). |
+| **Diagnostics** | `csw doctor` checks everything csw needs. See [troubleshooting](docs/troubleshooting.md#doctor). |
+| **Updates** | `csw update` verifies the checksum before replacing the binary. |
 
-- Account switching does not send tokens to a csw service.
-- Both Claude Code and Claude Desktop are optional — csw works with either or both.
-- On switch, Claude Desktop is quit automatically and relaunched.
+## Comparison
 
-### Profile switching
+The table is based on what each project's README documents as of 2026-10-24. ✅ means documented, ➖ means the README does not mention it (not that it is missing). Corrections are welcome.
 
-Switching profiles is instant because `~/.claude.json` and `~/.claude/` are symlinks. Changing them is an atomic filesystem operation — no copying, no rewriting.
+| | csw | [claude-switch](https://github.com/SaschaHeyer/claude-switch) | [Cloak](https://github.com/synth1s/cloak) | [claudectx](https://github.com/foxj77/claudectx) | [claude-account](https://github.com/hamzarehmandeveloper/claude-account) | [swapdex](https://github.com/youdie006/swapdex) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Language | ⚡ Zig | 🐚 Bash | 🟩 Node.js | 🐹 Go | 🦀 Rust | 🦀 Rust |
+| Single static binary | ✅ | ➖ needs `gum` | ➖ needs Node 20+ | ✅ | ✅ | ✅ |
+| Separate config per profile | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Switchable default profile | ✅ | ➖ | ➖ | ✅ | ➖ | ➖ |
+| Concurrent terminals | ✅ | ✅ | ✅ | ✅ `run` | ✅ | ✅ |
+| Per-directory binding | ✅ `.csw` + hook | ➖ | ✅ `bind` | ➖ | ➖ | ➖ |
+| Claude Desktop | ✅ | ➖ | ➖ | ➖ | ➖ | ➖ |
+| Shell completions | ✅ zsh, bash, fish | ➖ | ➖ | ✅ bash, zsh, fish | ➖ | ➖ |
+| Man page | ✅ | ➖ | ➖ | ➖ | ➖ | ➖ |
+| Diagnostics (`doctor`) | ✅ | ➖ | ➖ | ➖ | ➖ | ✅ |
+| Share skills and plugins | ✅ `share` | ✅ | ➖ | ➖ | ➖ | ➖ |
+| Rename a profile | ✅ | ➖ | ✅ | ➖ | ➖ | ➖ |
+| No wrapper, shim or proxy | ✅ | ✅ | ✅ | ✅ | ➖ wrapper | ➖ shim + proxy |
+| Checksum-verified install and update | ✅ | ➖ | ➖ | ➖ | ✅ checksums | ➖ |
+| Build provenance attestations | ✅ | ➖ | ➖ | ➖ | ➖ | ➖ |
+| macOS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Linux | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Windows | ➖ WSL | ➖ | ✅ | ✅ | ➖ | ➖ |
 
-Claude Desktop uses real directory renames instead of symlinks (Electron doesn't follow symlinks for its data directory). On switch, csw renames `Claude/` → `Claude.<from>/` and `Claude.<to>/` → `Claude/`.
+Where the others go further: claudectx also manages API providers, MCP servers and `CLAUDE.md` per profile and runs on Windows. claude-switch (SaschaHeyer) also syncs sessions. swapdex covers several CLIs and reports usage and quota. csw stays focused on switching accounts safely.
 
-## Development
+Other projects worth a look, not evaluated here: [clauth](https://crates.io/crates/clauth), [ccsw](https://crates.io/crates/ccsw), [claude-account-switch](https://github.com/ftery0/claude-account-switch) and [ccswitch](https://github.com/binoyPeries/ccswitch).
 
-```bash
-git clone https://github.com/mtxr/claude-switch
-cd claude-switch
+## Documentation
 
-# Debug build (fast compile, leak detection)
-zig build
-
-# Optimised builds
-zig build -Doptimize=ReleaseSafe   # bounds checks on, ~670 KB
-zig build -Doptimize=ReleaseSmall  # smallest binary
-zig build -Doptimize=ReleaseFast   # max speed
-
-# Run tests
-zig build test
-```
-
-CI runs on every push: `zig build` (debug) and `zig build test`.
-
-Releases are built automatically when a tag is pushed:
-
-```bash
-git tag v0.2.0
-git push origin --tags
-```
-
-GitHub Actions cross-compiles arm64 and x86_64 binaries (`-Doptimize=ReleaseSmall`) and publishes them to the release.
+- [Install](docs/install.md)
+- [More demos](docs/demos.md)
+- [Usage](docs/usage.md)
+- [Profiles in several terminals and directories](docs/profiles.md)
+- [How it works](docs/how-it-works.md)
+- [Troubleshooting, Linux and known limitations](docs/troubleshooting.md)
+- [Migrating](docs/migrating.md)
+- [Development](docs/development.md)
 
 ## License
 
